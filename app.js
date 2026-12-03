@@ -1,0 +1,1664 @@
+"use strict";
+
+/* ────────────────────────────────────────────────────────────
+   Детали на печать — клиентская часть
+   ──────────────────────────────────────────────────────────── */
+
+const LS_KEY = "pp_key";
+const LS_CACHE = "pp_cache_v1";
+const MAX_PHOTO_CHARS = 900_000;
+
+// Адрес API. Страница может открываться с другого хоста (GitHub Pages),
+// где нет проблемного HTTP/3, а данные лежат на Cloudflare.
+const API_ORIGIN = (() => {
+  const meta = document.querySelector('meta[name="pp-api"]');
+  return ((meta && meta.content) || "").trim().replace(/\/+$/, "");
+})();
+
+const STATUS = {
+  needed: { label: "Нужно", cls: "needed" },
+  queued: { label: "В очереди", cls: "queued" },
+  printing: { label: "Печатается", cls: "printing" },
+  done: { label: "Напечатано", cls: "done" },
+};
+const PRIORITY = {
+  high: { label: "Срочно", cls: "high" },
+  normal: { label: "Обычный", cls: "normal" },
+  low: { label: "Когда-нибудь", cls: "low" },
+};
+const PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
+
+const state = {
+  parts: [],
+  filter: "all",
+  search: "",
+  sort: "priority",
+  selected: new Set(),
+  editingId: null,
+  pendingPhoto: "",
+  editPhoto: "",
+  editKeepPhoto: false,
+  photoFailed: new Set(),
+  key: localStorage.getItem(LS_KEY) || "",
+  lastSync: null,
+  busy: false,
+};
+
+let els = {};
+let toastTimer = null;
+let listening = false;
+let recognition = null;
+let installPrompt = null;
+let restoreInput = null;
+let lastAutoRefresh = 0;
+
+/* ── Утилиты ─────────────────────────────────────────────── */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+const esc = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+
+const vibrate = (ms) => { try { navigator.vibrate?.(ms); } catch {} };
+
+function toast(message, isError = false) {
+  els.toast.textContent = message;
+  els.toast.classList.toggle("error", isError);
+  els.toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.remove("show"), 2800);
+}
+
+function setSync(mode) {
+  const el = els.syncStatus;
+  el.classList.toggle("is-offline", mode === "offline");
+  if (mode === "loading") { el.textContent = "Загрузка…"; return; }
+  if (mode === "saving") { el.textContent = "Сохранение…"; return; }
+  if (mode === "offline") {
+    el.textContent = navigator.onLine ? "Нет связи с сервером" : "Офлайн · данные с устройства";
+    return;
+  }
+  const date = state.lastSync || new Date();
+  el.textContent = "Синхронизировано в " + date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtDate(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const options = { day: "numeric", month: "short" };
+  if (date.getFullYear() !== new Date().getFullYear()) options.year = "numeric";
+  return date.toLocaleDateString("ru-RU", options).replace(".", "");
+}
+
+function clampQty(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(1, Math.min(9999, n));
+}
+
+/* ── API ─────────────────────────────────────────────────── */
+
+// На части сетей HTTP/3 (QUIC) не работает: обычные запросы зависают.
+// WebSocket идёт по TCP и обходит эту проблему. Если он недоступен,
+// прозрачно возвращаемся к обычному fetch.
+
+let ppWs = null;
+let ppWsOpening = null;
+let ppWsSeq = 0;
+let ppWsBrokenUntil = 0;
+const ppWsPending = new Map();
+
+function wsAvailable() {
+  return typeof WebSocket !== "undefined";
+}
+
+function openWs() {
+  if (ppWs && ppWs.readyState === WebSocket.OPEN) return Promise.resolve(ppWs);
+  if (ppWsOpening) return ppWsOpening;
+  if (!wsAvailable()) return Promise.reject(new Error("WebSocket не поддерживается"));
+
+  ppWsOpening = new Promise((resolve, reject) => {
+    let socket;
+    try {
+      const target = new URL("/ws", API_ORIGIN || location.origin);
+      target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(target.href);
+    } catch (error) {
+      ppWsOpening = null;
+      reject(error);
+      return;
+    }
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { socket.close(); } catch {}
+      ppWsOpening = null;
+      reject(new Error("WebSocket: таймаут подключения"));
+    }, 6000);
+
+    socket.addEventListener("open", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ppWs = socket;
+      ppWsOpening = null;
+      resolve(socket);
+    });
+
+    socket.addEventListener("message", (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      const pending = ppWsPending.get(message.id);
+      if (!pending) return;
+      ppWsPending.delete(message.id);
+      clearTimeout(pending.timer);
+      pending.resolve(message);
+    });
+
+    const onGone = () => {
+      if (ppWs === socket) ppWs = null;
+      ppWsOpening = null;
+      for (const [id, pending] of ppWsPending) {
+        ppWsPending.delete(id);
+        clearTimeout(pending.timer);
+        pending.reject(new Error("WebSocket закрыт"));
+      }
+    };
+    socket.addEventListener("close", onGone);
+    socket.addEventListener("error", () => { try { socket.close(); } catch {} });
+  });
+
+  return ppWsOpening;
+}
+
+function wsRequest(path, method, body, key, timeout) {
+  return openWs().then((socket) => new Promise((resolve, reject) => {
+    const id = ++ppWsSeq;
+    const timer = setTimeout(() => {
+      ppWsPending.delete(id);
+      reject(new Error("WebSocket: таймаут запроса"));
+    }, timeout);
+    ppWsPending.set(id, { resolve, reject, timer });
+    try {
+      socket.send(JSON.stringify({ id, path, method, body, key }));
+    } catch (error) {
+      clearTimeout(timer);
+      ppWsPending.delete(id);
+      reject(error);
+    }
+  }));
+}
+
+function parseJson(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+async function api(path, options = {}) {
+  const { timeout = 20000, retries = 0, key = state.key, ...rest } = options;
+  const method = String(rest.method || "GET").toUpperCase();
+  const body = typeof rest.body === "string"
+    ? rest.body
+    : (rest.body === undefined || rest.body === null ? undefined : JSON.stringify(rest.body));
+
+  // 1) Сначала WebSocket — он не зависит от сломанного HTTP/3.
+  if (wsAvailable() && Date.now() > ppWsBrokenUntil) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const message = await wsRequest(path, method, body, key, timeout);
+        const data = typeof message.body === "string" ? parseJson(message.body) : null;
+        if (message.status >= 200 && message.status < 300) return data;
+        const error = new Error((data && data.error) || ("Ошибка " + message.status));
+        error.status = message.status;
+        throw error;
+      } catch (error) {
+        // Ответ сервера (например, 401) — это не сбой транспорта.
+        if (error && error.status) throw error;
+        if (attempt === 0) await sleep(300);
+      }
+    }
+    // WebSocket не поднялся — на время переключаемся на обычный fetch.
+    ppWsBrokenUntil = Date.now() + 30000;
+  }
+
+  // 2) Обычный HTTP — запасной путь.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  let response;
+  try {
+    response = await fetch(API_ORIGIN + "/api" + path, {
+      ...rest,
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        "x-key": key,
+        ...(options.headers || {}),
+      },
+    });
+  } catch (error) {
+    clearTimeout(timer);
+    const recoverable = error.name === "AbortError" || error instanceof TypeError;
+    if (recoverable && retries > 0) {
+      await sleep(500);
+      return api(path, { ...options, timeout, retries: retries - 1 });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!response.ok) {
+    let message = "Ошибка " + response.status;
+    try {
+      const data = await response.json();
+      if (data && data.error) message = data.error;
+    } catch {}
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+  if (response.status === 204) return null;
+  return response.json();
+}
+
+const PHOTO_CHUNK = 12000;
+
+async function uploadPhoto(partId, dataUrl, onProgress) {
+  const deadline = Date.now() + 90000;
+  for (let offset = 0; offset < dataUrl.length; offset += PHOTO_CHUNK) {
+    if (Date.now() > deadline) throw new Error("Фото не загрузилось вовремя");
+    const chunk = dataUrl.slice(offset, offset + PHOTO_CHUNK);
+    const final = offset + PHOTO_CHUNK >= dataUrl.length;
+    await api("/parts/" + encodeURIComponent(partId) + "/photo", {
+      method: "PATCH",
+      retries: 1,
+      timeout: 15000,
+      body: JSON.stringify({ offset, chunk, final }),
+    });
+    if (onProgress) onProgress(Math.min(1, (offset + chunk.length) / dataUrl.length));
+  }
+}
+
+function queuePhotoUpload(part, photo, previous) {
+  const prevPhoto = previous ? previous.photo : "";
+  const prevHasPhoto = previous ? Boolean(previous.hasPhoto) : false;
+  part.photo = photo;
+  part.hasPhoto = true;
+  render();
+
+  uploadPhoto(part.id, photo)
+    .then(() => {
+      if (!state.parts.some((item) => item.id === part.id)) return;
+      state.photoFailed.delete(part.id);
+      persistCache();
+      render();
+      toast("Фото загружено: " + part.name);
+    })
+    .catch(() => {
+      if (!state.parts.some((item) => item.id === part.id)) return;
+      part.photo = prevPhoto;
+      part.hasPhoto = prevHasPhoto;
+      state.photoFailed.add(part.id);
+      persistCache();
+      render();
+      toast("Фото не загрузилось: " + part.name + ". Можно добавить позже.", true);
+    });
+}
+
+async function fetchPhoto(id, onProgress) {
+  let offset = 0;
+  let total = null;
+  const pieces = [];
+  const deadline = Date.now() + 120000;
+
+  while (total === null || offset < total) {
+    if (Date.now() > deadline) throw new Error("Фото не загрузилось вовремя");
+    const data = await api(
+      "/parts/" + encodeURIComponent(id) + "/photo?offset=" + offset + "&length=" + PHOTO_CHUNK,
+      { timeout: 30000, retries: 2 }
+    );
+    // Совместимость со старой версией сервера, которая отдавала фото целиком.
+    if (data.chunk === undefined && typeof data.photo === "string") return data.photo;
+
+    const chunk = typeof data.chunk === "string" ? data.chunk : "";
+    pieces.push(chunk);
+    offset += chunk.length;
+    if (typeof data.total === "number") total = data.total;
+    if (data.done || !chunk) break;
+    if (onProgress && total) onProgress(Math.min(1, offset / total));
+  }
+
+  return pieces.join("");
+}
+
+let photosLoading = false;
+
+async function loadPhotos() {
+  if (photosLoading) return;
+  photosLoading = true;
+  try {
+    for (const part of state.parts) {
+      if (!part.hasPhoto || part.photo || state.photoFailed.has(part.id)) continue;
+      try {
+        const photo = await fetchPhoto(part.id);
+        if (photo) {
+          part.photo = photo;
+          render();
+        } else {
+          part.hasPhoto = false;
+          render();
+        }
+      } catch {
+        state.photoFailed.add(part.id);
+      }
+    }
+  } finally {
+    photosLoading = false;
+  }
+}
+
+async function loadPartPhoto(id) {
+  const part = state.parts.find((item) => item.id === id);
+  if (!part || part.photo) {
+    if (part && part.photo) openLightbox(part.photo);
+    return;
+  }
+  setSync("saving");
+  try {
+    const photo = await fetchPhoto(id);
+    state.photoFailed.delete(id);
+    if (photo) {
+      part.photo = photo;
+      part.hasPhoto = true;
+      persistCache();
+      render();
+      openLightbox(photo);
+    } else {
+      part.hasPhoto = false;
+      render();
+    }
+  } catch (error) {
+    toast("Фото не загрузилось: " + error.message, true);
+  } finally {
+    setSync("ok");
+  }
+}
+
+function persistCache() {
+  try {
+    localStorage.setItem(LS_CACHE, JSON.stringify({ savedAt: Date.now(), parts: state.parts }));
+  } catch {
+    try {
+      const light = state.parts.map((part) => ({ ...part, photo: "" }));
+      localStorage.setItem(LS_CACHE, JSON.stringify({ savedAt: Date.now(), parts: light }));
+    } catch {}
+  }
+}
+
+function restoreCache() {
+  try {
+    const raw = localStorage.getItem(LS_CACHE);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    const parts = Array.isArray(data) ? data : data.parts;
+    if (Array.isArray(parts)) {
+      state.parts = parts;
+      if (data.savedAt) state.lastSync = new Date(data.savedAt);
+      render();
+      setSync("ok");
+    }
+  } catch {}
+}
+
+async function refresh({ quiet = false } = {}) {
+  if (!state.key) return;
+  if (!quiet) setSync("loading");
+  try {
+    const data = await api("/parts");
+    const incoming = Array.isArray(data.parts) ? data.parts : [];
+    const previous = new Map(state.parts.map((part) => [part.id, part]));
+    for (const part of incoming) {
+      const old = previous.get(part.id);
+      if (old && old.photo && part.hasPhoto) part.photo = old.photo;
+    }
+    state.parts = incoming;
+    state.lastSync = new Date();
+    lastAutoRefresh = Date.now();
+    persistCache();
+    render();
+    setSync("ok");
+    loadPhotos();
+  } catch (error) {
+    if (error.status === 401) { setSync("offline"); showLogin(); return; }
+    setSync("offline");
+    if (!quiet) toast("Не удалось обновить: " + error.message, true);
+  }
+}
+
+/* ── Разбор продиктованной фразы ─────────────────────────── */
+
+const CYR = "а-яё";
+const RX = (body) => new RegExp(`(?<![${CYR}a-z])(?:${body})(?![${CYR}a-z])`, "iu");
+
+const MATERIALS = [
+  ["PETG", RX("petg|петг|пэтг")],
+  ["PLA", RX("pla|пла")],
+  ["ABS", RX("abs|абс")],
+  ["ASA", RX("asa|аса")],
+  ["TPU", RX("tpu|тпу|флекс")],
+  ["Nylon", RX("nylon|нейлон|капрон")],
+  ["PC", RX("polycarbonate|поликарбонат|pc")],
+  ["HIPS", RX("hips|хипс")],
+  ["PVA", RX("pva|пва")],
+  ["Смола", RX("resin|смол[аыуе]|фотополимер")],
+];
+
+const COLOR_END = "(?:ый|ий|ой|ая|яя|ое|ее|ые|ие|ого|его|ому|ему|ым|им|ей|ую|юю|ых|их|ыми|ими)?";
+const colorRx = (stem, extra = "") => RX(stem + COLOR_END + (extra ? "|" + extra : ""));
+
+const COLORS = [
+  ["Серебристый", RX("серебр[а-я]*|silver")],
+  ["Золотой", colorRx("золот", "gold")],
+  ["Чёрный", colorRx("ч[её]рн", "black")],
+  ["Белый", colorRx("бел", "white")],
+  ["Серый", colorRx("сер", "gr[ae]y")],
+  ["Красный", colorRx("красн", "red")],
+  ["Синий", colorRx("син", "blue")],
+  ["Голубой", colorRx("голуб", "light\\s+blue")],
+  ["Зелёный", colorRx("зел[её]н", "green")],
+  ["Жёлтый", colorRx("ж[её]лт", "yellow")],
+  ["Оранжевый", colorRx("оранжев", "orange")],
+  ["Прозрачный", RX("прозрачн[а-я]*|clear|transparent")],
+  ["Розовый", colorRx("розов", "pink")],
+  ["Фиолетовый", colorRx("фиолетов", "purple|violet")],
+  ["Коричневый", colorRx("коричнев", "brown")],
+  ["Бежевый", colorRx("бежев", "beige")],
+  ["Хаки", RX("хаки|khaki")],
+];
+
+const QTY_RX = /(?<!\d)(\d{1,4})\s*(?:шт\.?|штук(?:а|и)?|штуч(?:ка|ки|ек)?|pcs?|pc|детал(?:ь|и|ей)|издел(?:ие|ия|ий))(?![а-яёa-z])/iu;
+const LOW_RX = RX("не\\s+срочно|неважно|не\\s+важно|когда[- ]нибудь|потом|низкий|low");
+const HIGH_RX = RX("срочно|очень\\s+важно|важно|асап|asap|high");
+const CMD_RX = /^\s*(?:добавь|добавить|напечатай|напечатать|запиши|записать|мне\s+нужно|нужно|надо)\s+/iu;
+
+function parsePhrase(text) {
+  let s = " " + String(text || "").replace(/\s+/g, " ").trim() + " ";
+  const result = { name: "", qty: 1, material: "", color: "", priority: "normal" };
+
+  const qty = s.match(QTY_RX);
+  if (qty) {
+    result.qty = Math.max(1, Math.min(9999, parseInt(qty[1], 10)));
+    s = s.replace(qty[0], " ");
+  }
+
+  for (const [label, rx] of MATERIALS) {
+    const match = s.match(rx);
+    if (match) { result.material = label; s = s.replace(match[0], " "); break; }
+  }
+
+  for (const [label, rx] of COLORS) {
+    const match = s.match(rx);
+    if (match) { result.color = label; s = s.replace(match[0], " "); break; }
+  }
+
+  if (LOW_RX.test(s)) { result.priority = "low"; s = s.replace(LOW_RX, " "); }
+  else if (HIGH_RX.test(s)) { result.priority = "high"; s = s.replace(HIGH_RX, " "); }
+
+  while (CMD_RX.test(s)) s = s.replace(CMD_RX, " ");
+
+  s = s
+    .replace(/[;,]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[\s,;.:\-–—]+|[\s,;.:\-–—]+$/g, "");
+
+  const stopStart = /^(?:из|с|со|для|под|на|в|и|цвета|цвет|материала|материал)\s+/iu;
+  while (stopStart.test(s)) s = s.replace(stopStart, "");
+  const stopEnd = /\s+(?:из|с|со|для|под|на|в|и|цвета|цвет|материала|материал)$/iu;
+  while (stopEnd.test(s)) s = s.replace(stopEnd, "");
+
+  s = s.trim().replace(/^[\s,;.:\-–—]+|[\s,;.:\-–—]+$/g, "");
+
+  if (s) result.name = s.charAt(0).toUpperCase() + s.slice(1);
+  return result;
+}
+
+/* ── Отрисовка ───────────────────────────────────────────── */
+
+function counts() {
+  const result = { needed: 0, queued: 0, printing: 0, done: 0 };
+  for (const part of state.parts) {
+    if (result[part.status] !== undefined) result[part.status] += 1;
+  }
+  return result;
+}
+
+function visibleParts() {
+  const query = state.search.trim().toLowerCase();
+  let list = state.parts.filter((part) => state.filter === "all" || part.status === state.filter);
+
+  if (query) {
+    list = list.filter((part) =>
+      [part.name, part.material, part.color, part.note, part.link]
+        .some((value) => String(value || "").toLowerCase().includes(query))
+    );
+  }
+
+  const sort = state.sort;
+  list.sort((a, b) => {
+    if (sort === "priority") {
+      const doneDiff = Number(a.status === "done") - Number(b.status === "done");
+      if (doneDiff) return doneDiff;
+      const priorityDiff = (PRIORITY_ORDER[a.priority] ?? 1) - (PRIORITY_ORDER[b.priority] ?? 1);
+      if (priorityDiff) return priorityDiff;
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    }
+    if (sort === "newest") return new Date(b.createdAt) - new Date(a.createdAt);
+    if (sort === "name") return String(a.name).localeCompare(String(b.name), "ru");
+    if (sort === "qty") return Number(b.qty) - Number(a.qty);
+    return 0;
+  });
+
+  return list;
+}
+
+function render() {
+  if (!els.parts) return;
+
+  const stat = counts();
+  els.countNeeded.textContent = stat.needed;
+  els.countQueued.textContent = stat.queued;
+  els.countPrinting.textContent = stat.printing;
+  els.countDone.textContent = stat.done;
+
+  document.querySelectorAll(".stat").forEach((button) => {
+    button.classList.toggle("active", state.filter === button.dataset.filter);
+  });
+  document.querySelectorAll("#filter-chips .chip").forEach((button) => {
+    button.classList.toggle("active", state.filter === button.dataset.filter);
+  });
+
+  const total = state.parts.length;
+  els.progressBar.style.width = total ? Math.round((stat.done / total) * 100) + "%" : "0%";
+  els.progressText.textContent = stat.done + " из " + total;
+
+  const list = visibleParts();
+  els.listCount.textContent = state.filter === "all" && !state.search
+    ? total + " " + plural(total, "деталь", "детали", "деталей")
+    : list.length + " из " + total;
+
+  for (const id of [...state.selected]) {
+    if (!state.parts.some((part) => part.id === id)) state.selected.delete(id);
+  }
+
+  els.parts.innerHTML = list.length ? list.map(partRowHtml).join("") : emptyHtml();
+
+  const allChecked = list.length > 0 && list.every((part) => state.selected.has(part.id));
+  els.selectAll.checked = allChecked;
+  els.selectAll.indeterminate = !allChecked && list.some((part) => state.selected.has(part.id));
+
+  updateBulkBar();
+}
+
+function plural(n, one, few, many) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+}
+
+function partRowHtml(part) {
+  const status = STATUS[part.status] || STATUS.needed;
+  const priority = PRIORITY[part.priority] || PRIORITY.normal;
+  const materialLine = [part.material, part.color].filter(Boolean).join(" · ");
+  const checked = state.selected.has(part.id) ? " checked" : "";
+  const thumb = part.photo
+    ? `<img src="${esc(part.photo)}" alt="" loading="lazy" data-photo>`
+    : part.hasPhoto
+      ? `<button type="button" class="photo-load" data-load-photo title="Показать фото" aria-label="Показать фото"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg></button>`
+    : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M12 12v2"/></svg>`;
+
+  const options = Object.entries(STATUS)
+    .map(([value, meta]) => `<option value="${value}"${value === part.status ? " selected" : ""}>${meta.label}</option>`)
+    .join("");
+
+  return `
+    <div class="part-row ${part.status === "done" ? "is-done" : ""}" data-id="${esc(part.id)}">
+      <input type="checkbox" class="row-check"${checked} aria-label="Выбрать ${esc(part.name)}">
+      <div class="p-thumb${part.photo || part.hasPhoto ? " has" : ""}">${thumb}</div>
+      <div class="p-main">
+        <div class="p-title">
+          <button type="button" class="p-name" data-edit>${esc(part.name)}</button>
+          <span class="qty-chip">×${part.qty}</span>
+        </div>
+        <div class="p-meta">
+          ${materialLine ? `<span class="badge mat">${esc(materialLine)}</span>` : ""}
+          ${part.priority === "high" ? `<span class="badge prio high">${priority.label}</span>` : ""}
+          ${part.priority === "low" ? `<span class="badge prio low">${priority.label}</span>` : ""}
+          ${part.link ? `<a class="p-link" href="${esc(part.link)}" target="_blank" rel="noopener noreferrer">Модель ↗</a>` : ""}
+          <span class="p-date">${fmtDate(part.createdAt)}</span>
+          ${part.note ? `<span class="p-note">${esc(part.note)}</span>` : ""}
+        </div>
+      </div>
+      <div class="p-qty"><b>${part.qty}</b><span>шт</span></div>
+      <select class="status-select st-${status.cls}" aria-label="Статус: ${esc(part.name)}">${options}</select>
+      <button type="button" class="icon-btn row-more" data-edit aria-label="Изменить ${esc(part.name)}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>
+      </button>
+    </div>`;
+}
+
+function emptyHtml() {
+  const filtered = state.parts.length > 0;
+  return `
+    <div class="empty">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M9 20h6"/><path d="M12 12v2"/>
+      </svg>
+      <h3>${filtered ? "Ничего не найдено" : "Пока пусто"}</h3>
+      <p>${filtered
+        ? "Попробуйте изменить фильтр или поисковый запрос."
+        : "Продиктуйте первую деталь — она появится здесь и сразу станет доступна на всех устройствах."}</p>
+    </div>`;
+}
+
+/* ── Работа с формой добавления ──────────────────────────── */
+
+function syncParsedFields() {
+  const raw = els.quickInput.value;
+  const parsed = parsePhrase(raw);
+
+  const chips = [];
+  if (parsed.qty > 1) chips.push(parsed.qty + " шт");
+  if (parsed.material) chips.push(parsed.material);
+  if (parsed.color) chips.push(parsed.color);
+  if (parsed.priority !== "normal") chips.push(PRIORITY[parsed.priority].label);
+
+  els.preview.innerHTML = chips.map((chip) => `<span class="chip">${esc(chip)}</span>`).join("");
+  els.preview.hidden = chips.length === 0;
+
+  if (els.fQty.dataset.auto !== "0") els.fQty.value = parsed.qty;
+  if (els.fMaterial.dataset.auto !== "0") els.fMaterial.value = parsed.material;
+  if (els.fColor.dataset.auto !== "0") els.fColor.value = parsed.color;
+  if (els.fPriority.dataset.auto !== "0") els.fPriority.value = parsed.priority;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function addPart() {
+  if (state.busy) return;
+  const raw = els.quickInput.value.trim();
+  if (!raw) {
+    toast("Напишите или продиктуйте название детали");
+    els.quickInput.focus();
+    return;
+  }
+
+  const parsed = parsePhrase(raw);
+  const photo = state.pendingPhoto;
+  const partId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+  const payload = {
+    id: partId,
+    name: parsed.name || raw,
+    qty: clampQty(els.fQty.value),
+    material: els.fMaterial.value.trim(),
+    color: els.fColor.value.trim(),
+    priority: els.fPriority.value,
+    status: "needed",
+    link: els.fLink.value.trim(),
+    note: els.fNote.value.trim(),
+  };
+
+  state.busy = true;
+  els.addBtn.disabled = true;
+  setSync("saving");
+  try {
+    let data = null;
+    for (let attempt = 0; attempt < 3 && !data; attempt++) {
+      try {
+        data = await api("/parts", { method: "POST", body: JSON.stringify(payload), timeout: 30000 });
+      } catch (error) {
+        if (error.status) throw error;
+        if (attempt < 2) {
+          await sleep(500 + attempt * 700);
+          continue;
+        }
+        // Связь могла оборваться уже после сохранения: проверяем, есть ли деталь.
+        await refresh({ quiet: true });
+        const saved = state.parts.find((part) => part.id === partId);
+        if (saved) data = { part: saved };
+        else throw error;
+      }
+    }
+    const part = data.part;
+    if (!state.parts.some((item) => item.id === part.id)) state.parts.unshift(part);
+    if (photo) queuePhotoUpload(part, photo);
+    state.lastSync = new Date();
+    persistCache();
+    resetAddForm();
+    render();
+    setSync("ok");
+    toast("Добавлено: " + payload.name + (photo ? " (фото загружается)" : ""));
+    vibrate(12);
+    els.quickInput.focus();
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else if (error.name === "AbortError") toast("Сервер не ответил. Проверьте связь и повторите.", true);
+    else toast(error.message, true);
+  } finally {
+    state.busy = false;
+    els.addBtn.disabled = false;
+  }
+}
+
+function resetAddForm() {
+  els.quickInput.value = "";
+  els.fQty.value = 1;
+  els.fMaterial.value = "";
+  els.fColor.value = "";
+  els.fPriority.value = "normal";
+  els.fLink.value = "";
+  els.fNote.value = "";
+  els.fPhoto.value = "";
+  els.photoPreview.innerHTML = "";
+  state.pendingPhoto = "";
+  els.preview.innerHTML = "";
+  els.preview.hidden = true;
+  for (const field of [els.fQty, els.fMaterial, els.fColor, els.fPriority]) {
+    field.dataset.auto = "1";
+  }
+}
+
+async function compressImage(file) {
+  const image = await loadImage(file);
+  let maxSide = 1000;
+  let data = "";
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
+    const width = Math.max(1, Math.round(image.width * scale));
+    const height = Math.max(1, Math.round(image.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0, width, height);
+    data = canvas.toDataURL("image/jpeg", 0.72);
+    if (data.length <= 480_000) break;
+    maxSide = Math.round(maxSide * 0.78);
+  }
+
+  if (data.length > MAX_PHOTO_CHARS) throw new Error("Фото слишком большое");
+  return data;
+}
+
+function loadImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => { URL.revokeObjectURL(url); resolve(image); };
+    image.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Не удалось прочитать изображение")); };
+    image.src = url;
+  });
+}
+
+async function pickPhoto(file, target) {
+  if (!file) return;
+  if (!file.type.startsWith("image/")) { toast("Выберите изображение", true); return; }
+  try {
+    const data = await compressImage(file);
+    if (target === "add") {
+      state.pendingPhoto = data;
+      els.photoPreview.innerHTML = `<img src="${data}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
+    } else {
+      state.editPhoto = data;
+      renderEditPhoto();
+    }
+  } catch (error) {
+    toast(error.message || "Не удалось обработать фото", true);
+  }
+}
+
+/* ── Статусы и редактирование ────────────────────────────── */
+
+function replacePart(part) {
+  const index = state.parts.findIndex((item) => item.id === part.id);
+  const old = index >= 0 ? state.parts[index] : null;
+  if (old && old.photo && part.hasPhoto) part.photo = old.photo;
+  if (index >= 0) state.parts[index] = part;
+  else state.parts.unshift(part);
+}
+
+async function changeStatus(id, status) {
+  const part = state.parts.find((item) => item.id === id);
+  if (!part || part.status === status || !STATUS[status]) return;
+
+  const previous = part.status;
+  part.status = status;
+  render();
+
+  try {
+    const data = await api("/parts/" + encodeURIComponent(id), {
+      method: "PATCH",
+      retries: 1,
+      body: JSON.stringify({ status }),
+    });
+    replacePart(data.part);
+    state.lastSync = new Date();
+    persistCache();
+    render();
+    setSync("ok");
+    toast(part.name + " — " + STATUS[status].label.toLowerCase());
+    vibrate(8);
+  } catch (error) {
+    part.status = previous;
+    persistCache();
+    render();
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+async function openEdit(id) {
+  const part = state.parts.find((item) => item.id === id);
+  if (!part) return;
+
+  state.editingId = id;
+  state.editPhoto = part.photo || "";
+  state.editKeepPhoto = Boolean(part.hasPhoto && !part.photo);
+  els.eName.value = part.name;
+  els.eQty.value = part.qty;
+  els.eMaterial.value = part.material || "";
+  els.eColor.value = part.color || "";
+  els.ePriority.value = part.priority || "normal";
+  els.eStatus.value = part.status || "needed";
+  els.eLink.value = part.link || "";
+  els.eNote.value = part.note || "";
+  els.eMeta.textContent = "Добавлено " + fmtDate(part.createdAt) + (part.printedAt ? " · напечатано " + fmtDate(part.printedAt) : "");
+  renderEditPhoto();
+
+  els.modal.hidden = false;
+  document.body.style.overflow = "hidden";
+  setTimeout(() => els.eName.focus(), 50);
+
+  if (state.editKeepPhoto) {
+    try {
+      const photo = await fetchPhoto(id);
+      if (state.editingId === id) {
+        state.editPhoto = photo;
+        state.editKeepPhoto = false;
+        renderEditPhoto();
+      }
+    } catch {}
+  }
+}
+
+function renderEditPhoto() {
+  if (state.editPhoto) {
+    els.editPhoto.innerHTML = `
+      <div class="photo-box">
+        <img src="${esc(state.editPhoto)}" alt="Фото детали" data-edit-photo>
+        <div class="photo-actions">
+          <button type="button" class="ghost" data-photo-change>Заменить фото</button>
+          <button type="button" class="ghost danger" data-photo-remove>Удалить фото</button>
+        </div>
+      </div>
+      <input type="file" id="edit-photo-input" accept="image/*" hidden>`;
+  } else if (state.editKeepPhoto) {
+    els.editPhoto.innerHTML = `
+      <div class="photo-box">
+        <span class="badge">Фото есть</span>
+        <div class="photo-actions">
+          <button type="button" class="ghost" data-photo-change>Заменить фото</button>
+          <button type="button" class="ghost danger" data-photo-remove>Удалить фото</button>
+        </div>
+      </div>
+      <input type="file" id="edit-photo-input" accept="image/*" hidden>`;
+  } else {
+    els.editPhoto.innerHTML = `
+      <div class="photo-box">
+        <span class="badge">Без фото</span>
+        <div class="photo-actions">
+          <button type="button" class="ghost" data-photo-change>Добавить фото</button>
+        </div>
+      </div>
+      <input type="file" id="edit-photo-input" accept="image/*" hidden>`;
+  }
+
+  const input = $("#edit-photo-input", els.editPhoto);
+  $("[data-photo-change]", els.editPhoto)?.addEventListener("click", () => input.click());
+  $("[data-photo-remove]", els.editPhoto)?.addEventListener("click", () => {
+    state.editPhoto = "";
+    state.editKeepPhoto = false;
+    renderEditPhoto();
+  });
+  input?.addEventListener("change", (event) => {
+    pickPhoto(event.target.files[0], "edit");
+    event.target.value = "";
+  });
+  $("[data-edit-photo]", els.editPhoto)?.addEventListener("click", (event) => {
+    openLightbox(event.target.src);
+  });
+}
+
+function closeModal() {
+  els.modal.hidden = true;
+  state.editingId = null;
+  state.editPhoto = "";
+  state.editKeepPhoto = false;
+  document.body.style.overflow = els.login.hidden ? "" : "hidden";
+}
+
+async function saveEdit(event) {
+  event.preventDefault();
+  const id = state.editingId;
+  if (!id) return;
+
+  const current = state.parts.find((part) => part.id === id);
+  const newPhoto = state.editPhoto;
+  const photoChanged = Boolean(newPhoto) && newPhoto !== (current && current.photo ? current.photo : "");
+  const payload = {
+    name: els.eName.value.trim(),
+    qty: clampQty(els.eQty.value),
+    material: els.eMaterial.value.trim(),
+    color: els.eColor.value.trim(),
+    priority: els.ePriority.value,
+    status: els.eStatus.value,
+    link: els.eLink.value.trim(),
+    note: els.eNote.value.trim(),
+  };
+  if (!newPhoto && !state.editKeepPhoto) payload.photo = "";
+  if (!payload.name) { toast("Укажите название", true); els.eName.focus(); return; }
+
+  setSync("saving");
+  try {
+    const data = await api("/parts/" + encodeURIComponent(id), {
+      method: "PATCH",
+      retries: 1,
+      timeout: 30000,
+      body: JSON.stringify(payload),
+    });
+    const part = data.part;
+    replacePart(part);
+    if (photoChanged) {
+      queuePhotoUpload(part, newPhoto, {
+        photo: (current && current.photo) || "",
+        hasPhoto: Boolean(current && current.hasPhoto),
+      });
+    }
+    state.lastSync = new Date();
+    persistCache();
+    closeModal();
+    render();
+    setSync("ok");
+    toast("Сохранено");
+    vibrate(8);
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+async function deletePart() {
+  const id = state.editingId;
+  const part = state.parts.find((item) => item.id === id);
+  if (!id || !part) return;
+  if (!confirm("Удалить «" + part.name + "»? Это действие нельзя отменить.")) return;
+
+  try {
+    await api("/parts/" + encodeURIComponent(id), { method: "DELETE", retries: 1 });
+    state.parts = state.parts.filter((item) => item.id !== id);
+    state.selected.delete(id);
+    persistCache();
+    closeModal();
+    render();
+    toast("Удалено");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+/* ── Выделение и массовые действия ───────────────────────── */
+
+function updateBulkBar() {
+  const count = state.selected.size;
+  els.bulkbar.hidden = count === 0;
+  els.bulkCount.textContent = "Выбрано " + count;
+}
+
+async function bulkAction(action) {
+  if (action === "clear") {
+    state.selected.clear();
+    render();
+    return;
+  }
+
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  if (action === "delete" && !confirm("Удалить выбранные детали (" + ids.length + " шт.)?")) return;
+
+  const body = action === "delete" ? { ids, delete: true } : { ids, status: action };
+  setSync("saving");
+  try {
+    await api("/bulk", { method: "POST", retries: 1, timeout: 30000, body: JSON.stringify(body) });
+
+    if (action === "delete") {
+      state.parts = state.parts.filter((part) => !ids.includes(part.id));
+    } else {
+      const now = new Date().toISOString();
+      for (const part of state.parts) {
+        if (!ids.includes(part.id)) continue;
+        part.status = action;
+        part.printedAt = action === "done" ? part.printedAt || now : null;
+        part.updatedAt = now;
+      }
+    }
+
+    state.selected.clear();
+    state.lastSync = new Date();
+    persistCache();
+    render();
+    setSync("ok");
+    toast(action === "delete" ? "Удалено" : "Статус обновлён");
+    refresh({ quiet: true });
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+/* ── Вход ────────────────────────────────────────────────── */
+
+function showLogin(force = false) {
+  els.login.hidden = false;
+  els.loginError.hidden = true;
+  els.keyInput.value = "";
+  els.loginCancel.hidden = force || !state.key;
+  document.body.style.overflow = "hidden";
+  setTimeout(() => els.keyInput.focus(), 60);
+}
+
+function hideLogin() {
+  els.login.hidden = true;
+  document.body.style.overflow = els.modal.hidden ? "" : "hidden";
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
+  const key = els.keyInput.value.trim();
+  if (!key) return;
+
+  els.loginError.hidden = true;
+  els.loginSubmit.disabled = true;
+  els.loginSubmit.textContent = "Проверяем…";
+
+  try {
+    const data = await api("/parts", { key, retries: 1, timeout: 25000 });
+
+    state.key = key;
+    localStorage.setItem(LS_KEY, key);
+    state.parts = Array.isArray(data.parts) ? data.parts : [];
+    state.lastSync = new Date();
+    persistCache();
+    hideLogin();
+    render();
+    setSync("ok");
+    toast("Готово, таблица загружена");
+  } catch (error) {
+    if (error && error.status === 401) {
+      els.loginError.textContent = "Неверный ключ. Проверьте и попробуйте ещё раз.";
+    } else {
+      els.loginError.textContent = "Нет связи с сервером. Проверьте интернет и адрес.";
+    }
+    els.loginError.hidden = false;
+  } finally {
+    els.loginSubmit.disabled = false;
+    els.loginSubmit.textContent = "Войти";
+  }
+}
+
+function logout() {
+  localStorage.removeItem(LS_KEY);
+  localStorage.removeItem(LS_CACHE);
+  state.key = "";
+  state.parts = [];
+  state.selected.clear();
+  render();
+  showLogin(true);
+}
+
+/* ── Экспорт и импорт ────────────────────────────────────── */
+
+function download(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function stamp() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+}
+
+function csvCell(value) {
+  let text = String(value ?? "");
+  if (/^[=+\-@]/.test(text)) text = "'" + text;
+  return '"' + text.replace(/"/g, '""') + '"';
+}
+
+function exportCsv() {
+  if (!state.parts.length) { toast("Список пуст"); return; }
+  const rows = [["Название", "Количество", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Напечатано"]];
+  const sorted = [...state.parts].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  for (const part of sorted) {
+    rows.push([
+      part.name,
+      part.qty,
+      part.material,
+      part.color,
+      PRIORITY[part.priority]?.label || part.priority,
+      STATUS[part.status]?.label || part.status,
+      part.link,
+      part.note,
+      part.createdAt ? new Date(part.createdAt).toLocaleString("ru-RU") : "",
+      part.printedAt ? new Date(part.printedAt).toLocaleString("ru-RU") : "",
+    ]);
+  }
+  const csv = "\uFEFF" + rows.map((row) => row.map(csvCell).join(";")).join("\r\n");
+  download(new Blob([csv], { type: "text/csv;charset=utf-8" }), "detali-" + stamp() + ".csv");
+  toast("CSV скачан");
+}
+
+async function exportJson() {
+  setSync("saving");
+  toast("Готовим резервную копию…");
+  const parts = state.parts.map((part) => ({ ...part }));
+  let photoWarning = false;
+
+  // Фото загружаем по частям: большой ответ на такой сети может оборваться.
+  for (const part of parts) {
+    if (!part.hasPhoto || part.photo) continue;
+    try {
+      part.photo = await fetchPhoto(part.id);
+    } catch {
+      part.photo = "";
+      photoWarning = true;
+    }
+  }
+
+  const payload = {
+    app: "print-parts",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    parts,
+  };
+  download(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), "detali-backup-" + stamp() + ".json");
+  setSync("ok");
+  toast(photoWarning ? "Копия скачана без части фото (не удалось загрузить)" : "Резервная копия скачана", photoWarning);
+}
+
+async function importJson(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const data = JSON.parse(text);
+    const parts = Array.isArray(data) ? data : data.parts;
+    if (!Array.isArray(parts)) throw new Error("В файле нет массива parts");
+    if (!parts.length) { toast("В файле нет деталей", true); return; }
+    if (!confirm("Импортировать " + parts.length + " деталей? Совпадающие записи будут заменены.")) return;
+
+    setSync("saving");
+    const withPhotos = parts.filter((part) => part && part.photo && part.id);
+    const light = parts.map((part) => (part && typeof part === "object" ? { ...part, photo: "" } : part));
+    const result = await api("/import", { method: "POST", timeout: 60000, body: JSON.stringify({ parts: light }) });
+    let photoErrors = 0;
+    for (const part of withPhotos) {
+      try {
+        await uploadPhoto(part.id, part.photo);
+      } catch {
+        photoErrors += 1;
+      }
+    }
+    await refresh({ quiet: true });
+    const imported = result.imported ?? parts.length;
+    toast(photoErrors ? "Импортировано: " + imported + ", фото с ошибкой: " + photoErrors : "Импортировано: " + imported, photoErrors > 0);
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message || "Не удалось прочитать файл", true);
+  }
+}
+
+/* ── Фото на весь экран ──────────────────────────────────── */
+
+function openLightbox(src) {
+  if (!src) return;
+  els.lightboxImg.src = src;
+  els.lightbox.hidden = false;
+}
+
+function closeLightbox() {
+  els.lightbox.hidden = true;
+  els.lightboxImg.removeAttribute("src");
+}
+
+/* ── Диктовка ────────────────────────────────────────────── */
+
+function toggleMic() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    toast("Браузер не поддерживает диктовку. Используйте микрофон на клавиатуре телефона.", true);
+    els.quickInput.focus();
+    return;
+  }
+
+  if (listening) {
+    try { recognition.stop(); } catch {}
+    return;
+  }
+
+  try {
+    recognition = new SpeechRecognition();
+    recognition.lang = "ru-RU";
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      listening = true;
+      els.micBtn.classList.add("is-listening");
+      els.micBtn.setAttribute("aria-pressed", "true");
+      els.quickInput.placeholder = "Слушаю…";
+      vibrate(10);
+    };
+
+    recognition.onresult = (event) => {
+      let transcript = "";
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        transcript += event.results[i][0].transcript;
+      }
+      if (transcript.trim()) {
+        els.quickInput.value = transcript.trim();
+        syncParsedFields();
+      }
+    };
+
+    recognition.onerror = (event) => {
+      const messages = {
+        "not-allowed": "Разрешите доступ к микрофону в настройках браузера",
+        "service-not-allowed": "Браузер запретил встроенную диктовку. Нажмите микрофон на клавиатуре телефона.",
+        "no-speech": "Не расслышал — попробуйте ещё раз",
+        network: "Встроенная диктовка недоступна в этой сети. Нажмите микрофон на клавиатуре телефона.",
+        "audio-capture": "Микрофон не найден",
+      };
+      const message = messages[event.error];
+      if (message) toast(message, true);
+      // Встроенная диктовка в Chrome ходит на серверы Google. Если сеть их
+      // блокирует, остаётся микрофон на клавиатуре — сразу ставим курсор в поле.
+      if (event.error === "network" || event.error === "service-not-allowed" || event.error === "not-allowed") {
+        els.quickInput.focus();
+      }
+    };
+
+    recognition.onend = () => {
+      listening = false;
+      els.micBtn.classList.remove("is-listening");
+      els.micBtn.setAttribute("aria-pressed", "false");
+      els.quickInput.placeholder = "Например: «Шестерёнка 4 шт, PETG, чёрный, срочно»";
+      syncParsedFields();
+      els.quickInput.focus();
+    };
+
+    recognition.start();
+  } catch (error) {
+    toast("Не удалось включить микрофон", true);
+  }
+}
+
+/* ── Меню и установка ────────────────────────────────────── */
+
+function toggleMenu(force) {
+  const next = typeof force === "boolean" ? force : els.menuPop.hidden;
+  els.menuPop.hidden = !next;
+  els.menuBtn.setAttribute("aria-expanded", String(next));
+}
+
+function setupInstall() {
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    installPrompt = event;
+    els.installBtn.hidden = false;
+  });
+  window.addEventListener("appinstalled", () => {
+    installPrompt = null;
+    els.installBtn.hidden = true;
+    toast("Приложение установлено");
+  });
+}
+
+const SW_VERSION = "8";
+
+async function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  if (location.protocol !== "https:" && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") return;
+
+  try {
+    // Старый service worker работал по схеме «сеть в приоритете» и мог
+    // зависнуть на медленной сети. Убираем его и ставим версию с кэшем.
+    const registrations = await navigator.serviceWorker.getRegistrations();
+    for (const registration of registrations) {
+      const worker = registration.active || registration.waiting || registration.installing;
+      const url = worker ? worker.scriptURL : "";
+      if (!url.includes("sw.js?v=" + SW_VERSION)) await registration.unregister();
+    }
+    // Регистрация не должна держать приложение: на сетях с заблокированным
+    // HTTP/3 загрузка sw.js может зависнуть.
+    await Promise.race([
+      navigator.serviceWorker.register("sw.js?v=" + SW_VERSION, { updateViaCache: "none" }),
+      new Promise((resolve) => setTimeout(resolve, 10000)),
+    ]);
+  } catch {}
+}
+
+/* ── События ─────────────────────────────────────────────── */
+
+function bind() {
+  els.quickInput.addEventListener("input", syncParsedFields);
+  els.quickInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); addPart(); }
+  });
+  els.micBtn.addEventListener("click", toggleMic);
+  els.addBtn.addEventListener("click", addPart);
+
+  els.detailsToggle.addEventListener("click", () => {
+    const open = els.details.hidden;
+    els.details.hidden = !open;
+    els.detailsToggle.setAttribute("aria-expanded", String(open));
+  });
+
+  for (const field of [els.fQty, els.fMaterial, els.fColor, els.fPriority]) {
+    const markDirty = () => { field.dataset.auto = "0"; };
+    field.addEventListener("input", markDirty);
+    field.addEventListener("change", markDirty);
+    field.dataset.auto = "1";
+  }
+
+  els.photoBtn.addEventListener("click", () => els.fPhoto.click());
+  els.fPhoto.addEventListener("change", (event) => {
+    pickPhoto(event.target.files[0], "add");
+    event.target.value = "";
+  });
+  els.photoPreview.addEventListener("click", (event) => {
+    if (event.target.closest("[data-remove-photo]")) {
+      state.pendingPhoto = "";
+      els.photoPreview.innerHTML = "";
+    }
+  });
+
+  els.parts.addEventListener("click", (event) => {
+    const edit = event.target.closest("[data-edit]");
+    if (edit) {
+      const row = edit.closest(".part-row");
+      if (row) openEdit(row.dataset.id);
+      return;
+    }
+    const load = event.target.closest("[data-load-photo]");
+    if (load) {
+      const row = load.closest(".part-row");
+      if (row) loadPartPhoto(row.dataset.id);
+      return;
+    }
+    const image = event.target.closest("img[data-photo]");
+    if (image) openLightbox(image.src);
+  });
+
+  els.parts.addEventListener("change", (event) => {
+    const row = event.target.closest(".part-row");
+    if (!row) return;
+    if (event.target.classList.contains("row-check")) {
+      if (event.target.checked) state.selected.add(row.dataset.id);
+      else state.selected.delete(row.dataset.id);
+      updateBulkBar();
+    } else if (event.target.classList.contains("status-select")) {
+      changeStatus(row.dataset.id, event.target.value);
+    }
+  });
+
+  els.selectAll.addEventListener("change", () => {
+    const list = visibleParts();
+    if (els.selectAll.checked) list.forEach((part) => state.selected.add(part.id));
+    else list.forEach((part) => state.selected.delete(part.id));
+    render();
+  });
+
+  els.bulkbar.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-bulk]");
+    if (button) bulkAction(button.dataset.bulk);
+  });
+
+  els.stats.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-filter]");
+    if (!button) return;
+    state.filter = state.filter === button.dataset.filter ? "all" : button.dataset.filter;
+    render();
+  });
+
+  els.filterChips.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-filter]");
+    if (!button) return;
+    state.filter = button.dataset.filter;
+    render();
+  });
+
+  els.search.addEventListener("input", () => {
+    state.search = els.search.value;
+    render();
+  });
+
+  els.sort.addEventListener("change", () => {
+    state.sort = els.sort.value;
+    render();
+  });
+
+  els.menuBtn.addEventListener("click", () => toggleMenu());
+  els.menuPop.addEventListener("click", (event) => {
+    const item = event.target.closest("[data-menu]");
+    if (!item) return;
+    toggleMenu(false);
+    const action = item.dataset.menu;
+    if (action === "refresh") refresh();
+    if (action === "csv") exportCsv();
+    if (action === "backup") exportJson();
+    if (action === "restore") restoreInput.click();
+    if (action === "change-key") showLogin();
+    if (action === "logout") {
+      if (confirm("Выйти на этом устройстве? Ключ нужно будет ввести снова.")) logout();
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!els.menuPop.hidden && !els.menuPop.contains(event.target) && !els.menuBtn.contains(event.target)) {
+      toggleMenu(false);
+    }
+  });
+
+  els.installBtn.addEventListener("click", async () => {
+    if (!installPrompt) { toast("Откройте меню браузера → «Установить приложение»"); return; }
+    installPrompt.prompt();
+    await installPrompt.userChoice;
+    installPrompt = null;
+    els.installBtn.hidden = true;
+  });
+
+  els.modal.addEventListener("click", (event) => {
+    if (event.target === els.modal) closeModal();
+  });
+  els.modalClose.addEventListener("click", closeModal);
+  els.cancelBtn.addEventListener("click", closeModal);
+  els.editForm.addEventListener("submit", saveEdit);
+  els.deleteBtn.addEventListener("click", deletePart);
+
+  els.lightbox.addEventListener("click", closeLightbox);
+  els.lightboxClose.addEventListener("click", closeLightbox);
+
+  els.loginForm.addEventListener("submit", submitLogin);
+  els.loginCancel.addEventListener("click", () => {
+    if (!state.key) return;
+    hideLogin();
+    if (!state.parts.length) refresh({ quiet: true });
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if (!els.lightbox.hidden) { closeLightbox(); return; }
+      if (!els.modal.hidden) { closeModal(); return; }
+      if (!els.menuPop.hidden) { toggleMenu(false); return; }
+      if (!els.login.hidden && state.key) { hideLogin(); return; }
+    }
+    const tag = (event.target.tagName || "").toLowerCase();
+    const typing = tag === "input" || tag === "textarea" || tag === "select" || event.target.isContentEditable;
+    if (!typing && event.key === "/") {
+      event.preventDefault();
+      els.search.focus();
+    }
+    if (!typing && (event.key === "n" || event.key === "т") && els.modal.hidden && els.login.hidden) {
+      event.preventDefault();
+      els.quickInput.focus();
+    }
+  });
+
+  window.addEventListener("online", () => { setSync("ok"); refresh({ quiet: true }); });
+  window.addEventListener("offline", () => setSync("offline"));
+
+  window.addEventListener("focus", () => {
+    if (Date.now() - lastAutoRefresh > 30_000 && els.login.hidden && state.key) refresh({ quiet: true });
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastAutoRefresh > 30_000) {
+      refresh({ quiet: true });
+    }
+  });
+
+  setInterval(() => {
+    if (document.visibilityState === "visible" && state.key) refresh({ quiet: true });
+  }, 60_000);
+}
+
+/* ── Запуск ──────────────────────────────────────────────── */
+
+function init() {
+  els = {
+    syncStatus: $("#sync-status"),
+    installBtn: $("#install-btn"),
+    menuBtn: $("#menu-btn"),
+    menuPop: $("#menu-pop"),
+    quickInput: $("#quick-input"),
+    micBtn: $("#mic-btn"),
+    addBtn: $("#add-btn"),
+    detailsToggle: $("#details-toggle"),
+    details: $("#details"),
+    preview: $("#parse-preview"),
+    fQty: $("#f-qty"),
+    fMaterial: $("#f-material"),
+    fColor: $("#f-color"),
+    fPriority: $("#f-priority"),
+    fLink: $("#f-link"),
+    fNote: $("#f-note"),
+    fPhoto: $("#f-photo"),
+    photoBtn: $("#photo-btn"),
+    photoPreview: $("#photo-preview"),
+    stats: $("#stats"),
+    countNeeded: $("#count-needed"),
+    countQueued: $("#count-queued"),
+    countPrinting: $("#count-printing"),
+    countDone: $("#count-done"),
+    progressBar: $("#progress-bar"),
+    progressText: $("#progress-text"),
+    filterChips: $("#filter-chips"),
+    listCount: $("#list-count"),
+    search: $("#search"),
+    sort: $("#sort"),
+    selectAll: $("#select-all"),
+    parts: $("#parts"),
+    bulkbar: $("#bulkbar"),
+    bulkCount: $("#bulk-count"),
+    toast: $("#toast"),
+    modal: $("#modal"),
+    modalClose: $("#modal-close"),
+    editForm: $("#edit-form"),
+    editPhoto: $("#edit-photo"),
+    eName: $("#e-name"),
+    eQty: $("#e-qty"),
+    eMaterial: $("#e-material"),
+    eColor: $("#e-color"),
+    ePriority: $("#e-priority"),
+    eStatus: $("#e-status"),
+    eLink: $("#e-link"),
+    eNote: $("#e-note"),
+    eMeta: $("#e-meta"),
+    cancelBtn: $("#cancel-btn"),
+    deleteBtn: $("#delete-btn"),
+    login: $("#login"),
+    loginForm: $("#login-form"),
+    keyInput: $("#key-input"),
+    loginError: $("#login-error"),
+    loginCancel: $("#login-cancel"),
+    loginSubmit: $("#login-form button[type=submit]"),
+    lightbox: $("#lightbox"),
+    lightboxImg: $("#lightbox-img"),
+    lightboxClose: $("#lightbox-close"),
+  };
+
+  restoreInput = document.createElement("input");
+  restoreInput.type = "file";
+  restoreInput.accept = "application/json,.json";
+  restoreInput.hidden = true;
+  document.body.append(restoreInput);
+  restoreInput.addEventListener("change", (event) => {
+    importJson(event.target.files[0]);
+    event.target.value = "";
+  });
+
+  bind();
+  render();
+  setSync("loading");
+
+  if (state.key) {
+    restoreCache();
+    refresh({ quiet: true });
+  } else {
+    showLogin(true);
+  }
+
+  registerServiceWorker();
+  setupInstall();
+  try { navigator.storage?.persist?.(); } catch {}
+  window.__ppReady = true;
+  const bootError = document.getElementById("boot-error");
+  if (bootError) bootError.hidden = true;
+}
+
+// Скрипт может загрузиться как обычный <script> или позже, через загрузчик
+// с повторами. Во втором случае DOM уже готов — запускаем сразу.
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", init);
+} else {
+  init();
+}
