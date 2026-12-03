@@ -101,97 +101,58 @@ function clampQty(value) {
 
 /* ── API ─────────────────────────────────────────────────── */
 
-// На части сетей HTTP/3 (QUIC) не работает: обычные запросы зависают.
-// WebSocket идёт по TCP и обходит эту проблему. Если он недоступен,
-// прозрачно возвращаемся к обычному fetch.
-
-let ppWs = null;
-let ppWsOpening = null;
-let ppWsSeq = 0;
-let ppWsBrokenUntil = 0;
-const ppWsPending = new Map();
+// На этой сети ломается не только HTTP/3, но и долгие TCP-соединения:
+// после ~24 КБ данных соединение перестаёт отвечать. Поэтому каждый запрос
+// идёт по своему короткому WebSocket-соединению. Если WebSocket недоступен —
+// обычный fetch.
 
 function wsAvailable() {
   return typeof WebSocket !== "undefined";
 }
 
-function openWs() {
-  if (ppWs && ppWs.readyState === WebSocket.OPEN) return Promise.resolve(ppWs);
-  if (ppWsOpening) return ppWsOpening;
-  if (!wsAvailable()) return Promise.reject(new Error("WebSocket не поддерживается"));
-
-  ppWsOpening = new Promise((resolve, reject) => {
+function wsRequestOnce(path, method, body, key, timeout) {
+  return new Promise((resolve, reject) => {
     let socket;
     try {
       const target = new URL("/ws", API_ORIGIN || location.origin);
       target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
       socket = new WebSocket(target.href);
     } catch (error) {
-      ppWsOpening = null;
       reject(error);
       return;
     }
 
     let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { socket.close(); } catch {}
-      ppWsOpening = null;
-      reject(new Error("WebSocket: таймаут подключения"));
-    }, 6000);
-
-    socket.addEventListener("open", () => {
+    const finish = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      ppWs = socket;
-      ppWsOpening = null;
-      resolve(socket);
+      try { socket.close(); } catch {}
+      fn(value);
+    };
+    const timer = setTimeout(
+      () => finish(reject, new Error("WebSocket: таймаут запроса")),
+      timeout
+    );
+
+    socket.addEventListener("open", () => {
+      try {
+        socket.send(JSON.stringify({ id: 1, path, method, body, key }));
+      } catch (error) {
+        finish(reject, error);
+      }
     });
 
     socket.addEventListener("message", (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
-      const pending = ppWsPending.get(message.id);
-      if (!pending) return;
-      ppWsPending.delete(message.id);
-      clearTimeout(pending.timer);
-      pending.resolve(message);
+      if (!message || message.id !== 1) return;
+      finish(resolve, message);
     });
 
-    const onGone = () => {
-      if (ppWs === socket) ppWs = null;
-      ppWsOpening = null;
-      for (const [id, pending] of ppWsPending) {
-        ppWsPending.delete(id);
-        clearTimeout(pending.timer);
-        pending.reject(new Error("WebSocket закрыт"));
-      }
-    };
-    socket.addEventListener("close", onGone);
-    socket.addEventListener("error", () => { try { socket.close(); } catch {} });
+    socket.addEventListener("error", () => finish(reject, new Error("WebSocket: ошибка соединения")));
+    socket.addEventListener("close", () => finish(reject, new Error("WebSocket закрыт")));
   });
-
-  return ppWsOpening;
-}
-
-function wsRequest(path, method, body, key, timeout) {
-  return openWs().then((socket) => new Promise((resolve, reject) => {
-    const id = ++ppWsSeq;
-    const timer = setTimeout(() => {
-      ppWsPending.delete(id);
-      reject(new Error("WebSocket: таймаут запроса"));
-    }, timeout);
-    ppWsPending.set(id, { resolve, reject, timer });
-    try {
-      socket.send(JSON.stringify({ id, path, method, body, key }));
-    } catch (error) {
-      clearTimeout(timer);
-      ppWsPending.delete(id);
-      reject(error);
-    }
-  }));
 }
 
 function parseJson(text) {
@@ -205,24 +166,20 @@ async function api(path, options = {}) {
     ? rest.body
     : (rest.body === undefined || rest.body === null ? undefined : JSON.stringify(rest.body));
 
-  // 1) Сначала WebSocket — он не зависит от сломанного HTTP/3.
-  if (wsAvailable() && Date.now() > ppWsBrokenUntil) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const message = await wsRequest(path, method, body, key, timeout);
-        const data = typeof message.body === "string" ? parseJson(message.body) : null;
-        if (message.status >= 200 && message.status < 300) return data;
-        const error = new Error((data && data.error) || ("Ошибка " + message.status));
-        error.status = message.status;
-        throw error;
-      } catch (error) {
-        // Ответ сервера (например, 401) — это не сбой транспорта.
-        if (error && error.status) throw error;
-        if (attempt === 0) await sleep(300);
-      }
+  // 1) Свой WebSocket на каждый запрос — соединение не успевает накопить
+  //    больше ~24 КБ, после чего эта сеть его обрывает.
+  if (wsAvailable()) {
+    try {
+      const message = await wsRequestOnce(path, method, body, key, timeout);
+      const data = typeof message.body === "string" ? parseJson(message.body) : null;
+      if (message.status >= 200 && message.status < 300) return data;
+      const error = new Error((data && data.error) || ("Ошибка " + message.status));
+      error.status = message.status;
+      throw error;
+    } catch (error) {
+      // Ответ сервера (например, 401) — это не сбой транспорта.
+      if (error && error.status) throw error;
     }
-    // WebSocket не поднялся — на время переключаемся на обычный fetch.
-    ppWsBrokenUntil = Date.now() + 30000;
   }
 
   // 2) Обычный HTTP — запасной путь.
@@ -1352,7 +1309,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "8";
+const SW_VERSION = "9";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
