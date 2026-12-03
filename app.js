@@ -6,7 +6,11 @@
 
 const LS_KEY = "pp_key";
 const LS_CACHE = "pp_cache_v1";
+const LS_THEME = "pp_theme";
 const MAX_PHOTO_CHARS = 900_000;
+const MAX_AUDIO_CHARS = 2_000_000;
+const AUDIO_CHUNK = 16000;
+const MAX_RECORD_MS = 30000;
 
 // Адрес API. Страница может открываться с другого хоста (GitHub Pages),
 // где нет проблемного HTTP/3, а данные лежат на Cloudflare.
@@ -30,6 +34,8 @@ const PRIORITY_ORDER = { high: 0, normal: 1, low: 2 };
 
 const state = {
   parts: [],
+  models: [],
+  colors: [],
   filter: "all",
   search: "",
   sort: "priority",
@@ -42,15 +48,25 @@ const state = {
   key: localStorage.getItem(LS_KEY) || "",
   lastSync: null,
   busy: false,
+  editingModelId: null,
+  theme: localStorage.getItem(LS_THEME) || "system",
 };
 
 let els = {};
 let toastTimer = null;
 let listening = false;
 let recognition = null;
+let mediaRecorder = null;
+let mediaStream = null;
+let mediaChunks = [];
+let recordTimer = null;
+let recordStartedAt = 0;
+let recordCancelled = false;
+let micBusy = false;
 let installPrompt = null;
 let restoreInput = null;
 let lastAutoRefresh = 0;
+let themeMedia = null;
 
 /* ── Утилиты ─────────────────────────────────────────────── */
 
@@ -97,6 +113,66 @@ function clampQty(value) {
   const n = Math.round(Number(value));
   if (!Number.isFinite(n)) return 1;
   return Math.max(1, Math.min(9999, n));
+}
+
+function clampPrice(value) {
+  const n = Number(String(value ?? "").replace(",", "."));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(Math.min(10_000_000, n) * 100) / 100;
+}
+
+function fmtMoney(value) {
+  const n = clampPrice(value);
+  return n.toLocaleString("ru-RU", { minimumFractionDigits: 0, maximumFractionDigits: 2 }) + " ₽";
+}
+
+function totalOf(part) {
+  return clampPrice((Number(part.price) || 0) * (Number(part.qty) || 0));
+}
+
+function normalizeKey(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/[^a-zа-я0-9]+/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function titleCase(value) {
+  const text = String(value || "").trim();
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+}
+
+// Название из архива может прозвучать в другом падеже: «шестерёнку» вместо
+// «шестерёнка». Поэтому каждое слово ищем по началу и разрешаем окончание.
+function archiveNameRx(name) {
+  const words = String(name || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => {
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[её]/gi, "[её]");
+      // Последняя гласная и согласная делаются необязательными: «кнопка» в
+      // речи прозвучит как «кнопку», «шестерёнка» — как «шестерёнку».
+      return escaped.replace(/([а-яё])([а-яё])$/iu, (_all, a, b) => {
+        return "[" + a + "а-яё]*[" + b + "а-яё]*";
+      });
+    });
+  if (!words.length) return null;
+  return new RegExp(`(?<![${CYR}a-z])${words.join("\\s+")}(?![${CYR}a-z])`, "iu");
+}
+
+function findArchiveMatch(text, list) {
+  const source = String(text || "");
+  const sorted = [...list].sort((a, b) => normalizeKey(b.name).length - normalizeKey(a.name).length);
+  for (const item of sorted) {
+    const rx = archiveNameRx(item.name);
+    if (!rx) continue;
+    const match = source.match(rx);
+    if (match) return { item, match };
+  }
+  return null;
 }
 
 /* ── API ─────────────────────────────────────────────────── */
@@ -345,12 +421,18 @@ async function loadPartPhoto(id) {
 }
 
 function persistCache() {
+  const payload = {
+    savedAt: Date.now(),
+    parts: state.parts,
+    models: state.models,
+    colors: state.colors,
+  };
   try {
-    localStorage.setItem(LS_CACHE, JSON.stringify({ savedAt: Date.now(), parts: state.parts }));
+    localStorage.setItem(LS_CACHE, JSON.stringify(payload));
   } catch {
     try {
-      const light = state.parts.map((part) => ({ ...part, photo: "" }));
-      localStorage.setItem(LS_CACHE, JSON.stringify({ savedAt: Date.now(), parts: light }));
+      const light = { ...payload, parts: state.parts.map((part) => ({ ...part, photo: "" })) };
+      localStorage.setItem(LS_CACHE, JSON.stringify(light));
     } catch {}
   }
 }
@@ -363,8 +445,12 @@ function restoreCache() {
     const parts = Array.isArray(data) ? data : data.parts;
     if (Array.isArray(parts)) {
       state.parts = parts;
+      if (Array.isArray(data.models)) state.models = data.models;
+      if (Array.isArray(data.colors)) state.colors = data.colors;
       if (data.savedAt) state.lastSync = new Date(data.savedAt);
       render();
+      renderArchive();
+      renderDatalists();
       setSync("ok");
     }
   } catch {}
@@ -382,10 +468,14 @@ async function refresh({ quiet = false } = {}) {
       if (old && old.photo && part.hasPhoto) part.photo = old.photo;
     }
     state.parts = incoming;
+    if (Array.isArray(data.models)) state.models = data.models;
+    if (Array.isArray(data.colors)) state.colors = data.colors;
     state.lastSync = new Date();
     lastAutoRefresh = Date.now();
     persistCache();
     render();
+    renderArchive();
+    renderDatalists();
     setSync("ok");
     loadPhotos();
   } catch (error) {
@@ -437,13 +527,33 @@ const COLORS = [
 ];
 
 const QTY_RX = /(?<!\d)(\d{1,4})\s*(?:шт\.?|штук(?:а|и)?|штуч(?:ка|ки|ек)?|pcs?|pc|детал(?:ь|и|ей)|издел(?:ие|ия|ий))(?![а-яёa-z])/iu;
+const PRICE_RX = /(?<!\d)(?:цена|ценой|по)?\s*(\d{1,7}(?:[.,]\d{1,2})?)\s*(?:₽|руб(?:\.?|лей|ля|ль)?|р\.)(?![а-яёa-z])/iu;
 const LOW_RX = RX("не\\s+срочно|неважно|не\\s+важно|когда[- ]нибудь|потом|низкий|low");
 const HIGH_RX = RX("срочно|очень\\s+важно|важно|асап|asap|high");
 const CMD_RX = /^\s*(?:добавь|добавить|напечатай|напечатать|запиши|записать|мне\s+нужно|нужно|надо)\s+/iu;
+const COLOR_MARK_RX = /(?:^|\s)(?:цвет|цвета|цветом)\s+([а-яёa-z][а-яёa-z\- ]{2,48})/iu;
 
 function parsePhrase(text) {
   let s = " " + String(text || "").replace(/\s+/g, " ").trim() + " ";
-  const result = { name: "", qty: 1, material: "", color: "", priority: "normal" };
+  const result = {
+    name: "", qty: 1, material: "", color: "", priority: "normal",
+    price: 0, link: "", modelId: "", modelName: "",
+  };
+
+  // Сначала ищем модель из архива: её название, цена и параметры важнее
+  // общих правил разбора.
+  const modelMatch = findArchiveMatch(s, state.models);
+  if (modelMatch) {
+    const model = modelMatch.item;
+    result.name = model.name;
+    result.modelId = model.id;
+    result.modelName = model.name;
+    result.material = model.material || "";
+    result.color = model.color || "";
+    result.link = model.link || "";
+    result.price = clampPrice(model.price);
+    s = s.replace(modelMatch.match[0], " ");
+  }
 
   const qty = s.match(QTY_RX);
   if (qty) {
@@ -451,14 +561,40 @@ function parsePhrase(text) {
     s = s.replace(qty[0], " ");
   }
 
+  const price = s.match(PRICE_RX);
+  if (price) {
+    result.price = clampPrice(price[1]);
+    s = s.replace(price[0], " ");
+  }
+
   for (const [label, rx] of MATERIALS) {
     const match = s.match(rx);
     if (match) { result.material = label; s = s.replace(match[0], " "); break; }
   }
 
-  for (const [label, rx] of COLORS) {
-    const match = s.match(rx);
-    if (match) { result.color = label; s = s.replace(match[0], " "); break; }
+  // Цвета из архива ищутся целиком, чтобы «космический серый» не превратился
+  // в «серый». Незнакомый цвет после слова «цвет» тоже принимаем.
+  const colorMatch = findArchiveMatch(s, state.colors);
+  if (colorMatch) {
+    result.color = colorMatch.item.name;
+    s = s.replace(colorMatch.match[0], " ");
+  } else {
+    for (const [label, rx] of COLORS) {
+      const match = s.match(rx);
+      if (match) { result.color = label; s = s.replace(match[0], " "); break; }
+    }
+  }
+
+  if (!result.color) {
+    const colorMark = s.match(COLOR_MARK_RX);
+    if (colorMark) {
+      let phrase = colorMark[1].trim();
+      phrase = phrase.split(/[,.;]|\s+(?:и|с|со|для|под|на|в|из|материал|количество)\s+/iu)[0].trim();
+      if (phrase.length >= 3) {
+        result.color = titleCase(phrase);
+        s = s.replace(colorMark[0], " ");
+      }
+    }
   }
 
   if (LOW_RX.test(s)) { result.priority = "low"; s = s.replace(LOW_RX, " "); }
@@ -476,10 +612,14 @@ function parsePhrase(text) {
   while (stopStart.test(s)) s = s.replace(stopStart, "");
   const stopEnd = /\s+(?:из|с|со|для|под|на|в|и|цвета|цвет|материала|материал)$/iu;
   while (stopEnd.test(s)) s = s.replace(stopEnd, "");
+  if (result.color) {
+    s = s.replace(/\s*цвет(?:а|ом)?\s*$/iu, " ");
+    s = s.replace(/^\s*цвет(?:а|ом)?\s+/iu, " ");
+  }
 
   s = s.trim().replace(/^[\s,;.:\-–—]+|[\s,;.:\-–—]+$/g, "");
 
-  if (s) result.name = s.charAt(0).toUpperCase() + s.slice(1);
+  if (s) result.name = titleCase(s);
   return result;
 }
 
@@ -547,6 +687,12 @@ function render() {
     ? total + " " + plural(total, "деталь", "детали", "деталей")
     : list.length + " из " + total;
 
+  const listSum = list.reduce((sum, part) => sum + totalOf(part), 0);
+  if (els.listTotal) {
+    els.listTotal.textContent = listSum > 0 ? "· " + fmtMoney(listSum) : "";
+    els.listTotal.hidden = listSum <= 0;
+  }
+
   for (const id of [...state.selected]) {
     if (!state.parts.some((part) => part.id === id)) state.selected.delete(id);
   }
@@ -573,6 +719,8 @@ function partRowHtml(part) {
   const priority = PRIORITY[part.priority] || PRIORITY.normal;
   const materialLine = [part.material, part.color].filter(Boolean).join(" · ");
   const checked = state.selected.has(part.id) ? " checked" : "";
+  const price = clampPrice(part.price);
+  const total = totalOf(part);
   const thumb = part.photo
     ? `<img src="${esc(part.photo)}" alt="" loading="lazy" data-photo>`
     : part.hasPhoto
@@ -602,6 +750,9 @@ function partRowHtml(part) {
         </div>
       </div>
       <div class="p-qty"><b>${part.qty}</b><span>шт</span></div>
+      <div class="p-price"${price > 0 ? "" : ' data-empty="1"'}>
+        ${price > 0 ? `<b>${esc(fmtMoney(total))}</b><span>${part.qty > 1 ? esc(fmtMoney(price)) + " × " + part.qty : "за шт"}</span>` : `<span>—</span>`}
+      </div>
       <select class="status-select st-${status.cls}" aria-label="Статус: ${esc(part.name)}">${options}</select>
       <button type="button" class="icon-btn row-more" data-edit aria-label="Изменить ${esc(part.name)}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>
@@ -630,18 +781,31 @@ function syncParsedFields() {
   const parsed = parsePhrase(raw);
 
   const chips = [];
+  if (parsed.modelName) chips.push(parsed.modelName);
   if (parsed.qty > 1) chips.push(parsed.qty + " шт");
   if (parsed.material) chips.push(parsed.material);
   if (parsed.color) chips.push(parsed.color);
+  if (parsed.price > 0) {
+    const total = parsed.price * parsed.qty;
+    chips.push(
+      parsed.qty > 1
+        ? parsed.qty + " × " + fmtMoney(parsed.price) + " = " + fmtMoney(total)
+        : fmtMoney(parsed.price) + " за шт"
+    );
+  }
   if (parsed.priority !== "normal") chips.push(PRIORITY[parsed.priority].label);
 
   els.preview.innerHTML = chips.map((chip) => `<span class="chip">${esc(chip)}</span>`).join("");
   els.preview.hidden = chips.length === 0;
 
   if (els.fQty.dataset.auto !== "0") els.fQty.value = parsed.qty;
+  if (els.fPrice && els.fPrice.dataset.auto !== "0") {
+    els.fPrice.value = parsed.price > 0 ? String(parsed.price) : "";
+  }
   if (els.fMaterial.dataset.auto !== "0") els.fMaterial.value = parsed.material;
   if (els.fColor.dataset.auto !== "0") els.fColor.value = parsed.color;
   if (els.fPriority.dataset.auto !== "0") els.fPriority.value = parsed.priority;
+  if (els.fLink && parsed.link && !els.fLink.value.trim()) els.fLink.value = parsed.link;
 }
 
 function sleep(ms) {
@@ -670,6 +834,7 @@ async function addPart() {
     status: "needed",
     link: els.fLink.value.trim(),
     note: els.fNote.value.trim(),
+    price: clampPrice(els.fPrice ? els.fPrice.value : 0),
   };
 
   state.busy = true;
@@ -695,6 +860,7 @@ async function addPart() {
     }
     const part = data.part;
     if (!state.parts.some((item) => item.id === part.id)) state.parts.unshift(part);
+    if (payload.color) rememberColor(payload.color);
     if (photo) queuePhotoUpload(part, photo);
     state.lastSync = new Date();
     persistCache();
@@ -718,6 +884,7 @@ async function addPart() {
 function resetAddForm() {
   els.quickInput.value = "";
   els.fQty.value = 1;
+  if (els.fPrice) els.fPrice.value = "";
   els.fMaterial.value = "";
   els.fColor.value = "";
   els.fPriority.value = "normal";
@@ -728,8 +895,8 @@ function resetAddForm() {
   state.pendingPhoto = "";
   els.preview.innerHTML = "";
   els.preview.hidden = true;
-  for (const field of [els.fQty, els.fMaterial, els.fColor, els.fPriority]) {
-    field.dataset.auto = "1";
+  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority]) {
+    if (field) field.dataset.auto = "1";
   }
 }
 
@@ -832,6 +999,8 @@ async function openEdit(id) {
   state.editKeepPhoto = Boolean(part.hasPhoto && !part.photo);
   els.eName.value = part.name;
   els.eQty.value = part.qty;
+  if (els.ePrice) els.ePrice.value = clampPrice(part.price) > 0 ? String(clampPrice(part.price)) : "";
+  updateEditTotal();
   els.eMaterial.value = part.material || "";
   els.eColor.value = part.color || "";
   els.ePriority.value = part.priority || "normal";
@@ -855,6 +1024,13 @@ async function openEdit(id) {
       }
     } catch {}
   }
+}
+
+function updateEditTotal() {
+  if (!els.eTotal) return;
+  const price = clampPrice(els.ePrice ? els.ePrice.value : 0);
+  const qty = clampQty(els.eQty ? els.eQty.value : 1);
+  els.eTotal.textContent = price > 0 ? fmtMoney(price * qty) : "0 ₽";
 }
 
 function renderEditPhoto() {
@@ -930,6 +1106,7 @@ async function saveEdit(event) {
     status: els.eStatus.value,
     link: els.eLink.value.trim(),
     note: els.eNote.value.trim(),
+    price: clampPrice(els.ePrice ? els.ePrice.value : 0),
   };
   if (!newPhoto && !state.editKeepPhoto) payload.photo = "";
   if (!payload.name) { toast("Укажите название", true); els.eName.focus(); return; }
@@ -944,6 +1121,7 @@ async function saveEdit(event) {
     });
     const part = data.part;
     replacePart(part);
+    if (payload.color) rememberColor(payload.color);
     if (photoChanged) {
       queuePhotoUpload(part, newPhoto, {
         photo: (current && current.photo) || "",
@@ -1065,10 +1243,14 @@ async function submitLogin(event) {
     state.key = key;
     localStorage.setItem(LS_KEY, key);
     state.parts = Array.isArray(data.parts) ? data.parts : [];
+    if (Array.isArray(data.models)) state.models = data.models;
+    if (Array.isArray(data.colors)) state.colors = data.colors;
     state.lastSync = new Date();
     persistCache();
     hideLogin();
     render();
+    renderArchive();
+    renderDatalists();
     setSync("ok");
     toast("Готово, таблица загружена");
   } catch (error) {
@@ -1121,12 +1303,14 @@ function csvCell(value) {
 
 function exportCsv() {
   if (!state.parts.length) { toast("Список пуст"); return; }
-  const rows = [["Название", "Количество", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Напечатано"]];
+  const rows = [["Название", "Количество", "Цена за шт", "Сумма", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Напечатано"]];
   const sorted = [...state.parts].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   for (const part of sorted) {
     rows.push([
       part.name,
       part.qty,
+      clampPrice(part.price),
+      totalOf(part),
       part.material,
       part.color,
       PRIORITY[part.priority]?.label || part.priority,
@@ -1161,9 +1345,11 @@ async function exportJson() {
 
   const payload = {
     app: "print-parts",
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     parts,
+    models: state.models,
+    colors: state.colors,
   };
   download(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), "detali-backup-" + stamp() + ".json");
   setSync("ok");
@@ -1183,7 +1369,15 @@ async function importJson(file) {
     setSync("saving");
     const withPhotos = parts.filter((part) => part && part.photo && part.id);
     const light = parts.map((part) => (part && typeof part === "object" ? { ...part, photo: "" } : part));
-    const result = await api("/import", { method: "POST", timeout: 60000, body: JSON.stringify({ parts: light }) });
+    const result = await api("/import", {
+      method: "POST",
+      timeout: 60000,
+      body: JSON.stringify({
+        parts: light,
+        models: Array.isArray(data.models) ? data.models : [],
+        colors: Array.isArray(data.colors) ? data.colors : [],
+      }),
+    });
     let photoErrors = 0;
     for (const part of withPhotos) {
       try {
@@ -1202,6 +1396,262 @@ async function importJson(file) {
   }
 }
 
+/* ── Архив моделей и цветов ──────────────────────────────── */
+
+const DEFAULT_COLORS = [
+  "Чёрный", "Белый", "Серый", "Красный", "Синий", "Голубой", "Зелёный",
+  "Жёлтый", "Оранжевый", "Прозрачный", "Серебристый", "Золотой", "Розовый",
+  "Фиолетовый", "Коричневый", "Бежевый", "Хаки",
+];
+
+function sortArchive() {
+  const byName = (a, b) => String(a.name).localeCompare(String(b.name), "ru");
+  state.models.sort(byName);
+  state.colors.sort(byName);
+}
+
+function upsertModel(model) {
+  const index = state.models.findIndex((item) => item.id === model.id);
+  if (index >= 0) state.models[index] = model;
+  else state.models.push(model);
+  sortArchive();
+}
+
+function upsertColor(color) {
+  const index = state.colors.findIndex((item) => item.id === color.id);
+  if (index >= 0) state.colors[index] = color;
+  else state.colors.push(color);
+  sortArchive();
+}
+
+async function rememberColor(name) {
+  const clean = String(name || "").trim().slice(0, 80);
+  const key = normalizeKey(clean);
+  if (!clean || !key || !state.key) return;
+  if (state.colors.some((color) => normalizeKey(color.name) === key)) return;
+  try {
+    const data = await api("/colors", { method: "POST", body: JSON.stringify({ name: clean }) });
+    if (data && data.color) {
+      upsertColor(data.color);
+      persistCache();
+      renderArchive();
+      renderDatalists();
+    }
+  } catch {
+    // Не мешаем сохранению детали: цвет можно добавить вручную позже.
+  }
+}
+
+function renderDatalists() {
+  const list = els.colorOptions;
+  if (!list) return;
+  const names = [...new Set([...DEFAULT_COLORS, ...state.colors.map((color) => color.name)])];
+  list.innerHTML = names.map((name) => `<option value="${esc(name)}"></option>`).join("");
+}
+
+function renderArchive() {
+  if (!els.modelsList || !els.colorsList) return;
+
+  els.modelsList.innerHTML = state.models.length
+    ? state.models.map((model) => `
+      <div class="archive-item" data-model-id="${esc(model.id)}">
+        <div class="archive-item-main">
+          <b>${esc(model.name)}</b>
+          <span>${esc([model.material, model.color].filter(Boolean).join(" · ")) || "без параметров"}</span>
+        </div>
+        <div class="archive-item-price">
+          <b>${esc(fmtMoney(model.price))}</b>
+          <span>за шт</span>
+        </div>
+        <div class="archive-item-actions">
+          <button type="button" class="icon-btn" data-model-edit aria-label="Изменить ${esc(model.name)}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>
+          </button>
+          <button type="button" class="icon-btn danger" data-model-delete aria-label="Удалить ${esc(model.name)}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg>
+          </button>
+        </div>
+      </div>`).join("")
+    : `<p class="archive-empty">В архиве пока нет моделей. Добавьте первую — и при диктовке подставится цена.</p>`;
+
+  els.colorsList.innerHTML = state.colors.length
+    ? state.colors.map((color) => `
+      <div class="archive-item color-item" data-color-id="${esc(color.id)}">
+        <span class="color-dot" style="background:${esc(color.hex || "#cbd5e1")}"></span>
+        <div class="archive-item-main"><b>${esc(color.name)}</b><span>${esc(color.hex || "без образца")}</span></div>
+        <div class="archive-item-actions">
+          <button type="button" class="icon-btn danger" data-color-delete aria-label="Удалить ${esc(color.name)}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg>
+          </button>
+        </div>
+      </div>`).join("")
+    : `<p class="archive-empty">Цветов пока нет. Продиктованный цвет добавится сам или добавьте его здесь.</p>`;
+}
+
+function openArchive(tab = "models") {
+  if (!els.archive) return;
+  renderArchive();
+  switchArchiveTab(tab);
+  els.archive.hidden = false;
+  document.body.style.overflow = "hidden";
+  setTimeout(() => els.mName && els.mName.focus(), 50);
+}
+
+function closeArchive() {
+  if (!els.archive) return;
+  els.archive.hidden = true;
+  resetModelForm();
+  document.body.style.overflow = els.modal.hidden && els.login.hidden ? "" : "hidden";
+}
+
+function switchArchiveTab(tab) {
+  for (const button of document.querySelectorAll("[data-archive-tab]")) {
+    button.classList.toggle("active", button.dataset.archiveTab === tab);
+  }
+  if (els.archiveModels) els.archiveModels.hidden = tab !== "models";
+  if (els.archiveColors) els.archiveColors.hidden = tab !== "colors";
+}
+
+function resetModelForm() {
+  state.editingModelId = null;
+  if (!els.modelForm) return;
+  els.modelForm.reset();
+  els.mPrice.value = "";
+  els.mColor.value = "";
+  els.mMaterial.value = "";
+  els.mLink.value = "";
+  els.modelCancel.hidden = true;
+  els.modelSubmit.textContent = "Добавить в архив";
+}
+
+function startEditModel(id) {
+  const model = state.models.find((item) => item.id === id);
+  if (!model) return;
+  state.editingModelId = id;
+  els.mName.value = model.name;
+  els.mPrice.value = clampPrice(model.price) > 0 ? String(clampPrice(model.price)) : "";
+  els.mMaterial.value = model.material || "";
+  els.mColor.value = model.color || "";
+  els.mLink.value = model.link || "";
+  els.modelCancel.hidden = false;
+  els.modelSubmit.textContent = "Сохранить";
+  switchArchiveTab("models");
+  els.mName.focus();
+}
+
+async function saveModel(event) {
+  event.preventDefault();
+  const name = els.mName.value.trim();
+  if (!name) { els.mName.focus(); return; }
+
+  const payload = {
+    name,
+    price: clampPrice(els.mPrice.value),
+    material: els.mMaterial.value.trim(),
+    color: els.mColor.value.trim(),
+    link: els.mLink.value.trim(),
+  };
+  const id = state.editingModelId;
+  setSync("saving");
+  try {
+    const data = await api(id ? "/models/" + encodeURIComponent(id) : "/models", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify(payload),
+    });
+    if (data && data.model) {
+      upsertModel(data.model);
+      if (payload.color) rememberColor(payload.color);
+      persistCache();
+      renderArchive();
+      renderDatalists();
+      resetModelForm();
+      toast(id ? "Модель обновлена" : "Модель добавлена в архив");
+    }
+    setSync("ok");
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+async function saveColor(event) {
+  event.preventDefault();
+  const name = els.cName.value.trim();
+  if (!name) { els.cName.focus(); return; }
+  setSync("saving");
+  try {
+    const data = await api("/colors", {
+      method: "POST",
+      body: JSON.stringify({ name, hex: els.cHex.value }),
+    });
+    if (data && data.color) {
+      upsertColor(data.color);
+      persistCache();
+      renderArchive();
+      renderDatalists();
+      els.cName.value = "";
+      toast("Цвет добавлен");
+    }
+    setSync("ok");
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+async function removeArchiveItem(kind, id) {
+  const item = (kind === "model" ? state.models : state.colors).find((entry) => entry.id === id);
+  if (!item) return;
+  if (!confirm("Удалить «" + item.name + "» из архива?")) return;
+  try {
+    await api("/" + (kind === "model" ? "models" : "colors") + "/" + encodeURIComponent(id), { method: "DELETE" });
+    if (kind === "model") state.models = state.models.filter((entry) => entry.id !== id);
+    else state.colors = state.colors.filter((entry) => entry.id !== id);
+    if (kind === "model" && state.editingModelId === id) resetModelForm();
+    persistCache();
+    renderArchive();
+    renderDatalists();
+    toast("Удалено из архива");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+/* ── Тема ────────────────────────────────────────────────── */
+
+function systemPrefersDark() {
+  try { return window.matchMedia("(prefers-color-scheme: dark)").matches; } catch { return false; }
+}
+
+function applyTheme(pref, save = true) {
+  const choice = ["light", "dark", "system"].includes(pref) ? pref : "system";
+  state.theme = choice;
+  if (save) {
+    try { localStorage.setItem(LS_THEME, choice); } catch {}
+  }
+  const dark = choice === "dark" || (choice === "system" && systemPrefersDark());
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", dark ? "#0e1116" : "#f97316");
+  for (const button of document.querySelectorAll("[data-theme-choice]")) {
+    button.classList.toggle("active", button.dataset.themeChoice === choice);
+  }
+}
+
+function initTheme() {
+  try { themeMedia = window.matchMedia("(prefers-color-scheme: dark)"); } catch {}
+  if (themeMedia) {
+    const onChange = () => { if (state.theme === "system") applyTheme("system", false); };
+    if (themeMedia.addEventListener) themeMedia.addEventListener("change", onChange);
+    else if (themeMedia.addListener) themeMedia.addListener(onChange);
+  }
+  applyTheme(state.theme, false);
+}
+
 /* ── Фото на весь экран ──────────────────────────────────── */
 
 function openLightbox(src) {
@@ -1217,16 +1667,211 @@ function closeLightbox() {
 
 /* ── Диктовка ────────────────────────────────────────────── */
 
-function toggleMic() {
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRecognition) {
-    toast("Браузер не поддерживает диктовку. Используйте микрофон на клавиатуре телефона.", true);
+const MIC_PLACEHOLDER = "Например: «Шестерёнка 4 шт, PETG, чёрный, срочно»";
+
+function setMicUi(mode) {
+  els.micBtn.classList.toggle("is-listening", mode === "recording");
+  els.micBtn.classList.toggle("is-busy", mode === "working");
+  els.micBtn.setAttribute("aria-pressed", String(mode === "recording"));
+  els.micBtn.disabled = mode === "working";
+  if (mode === "recording") els.quickInput.placeholder = "Говорите… Нажмите микрофон, чтобы закончить";
+  else if (mode === "working") els.quickInput.placeholder = "Распознаю речь…";
+  else els.quickInput.placeholder = MIC_PLACEHOLDER;
+}
+
+function canRecordAudio() {
+  return Boolean(
+    navigator.mediaDevices &&
+    navigator.mediaDevices.getUserMedia &&
+    window.MediaRecorder
+  );
+}
+
+function preferredAudioMime() {
+  const variants = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+  ];
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
+  return variants.find((type) => MediaRecorder.isTypeSupported(type)) || "";
+}
+
+async function startRecording() {
+  micBusy = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (error) {
+    micBusy = false;
+    const denied = error && (error.name === "NotAllowedError" || error.name === "SecurityError");
+    toast(denied ? "Разрешите доступ к микрофону в настройках браузера" : "Микрофон не найден", true);
+    return;
+  }
+
+  mediaStream = stream;
+  mediaChunks = [];
+  recordCancelled = false;
+  const mime = preferredAudioMime();
+  try {
+    mediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+  } catch {
+    mediaRecorder = new MediaRecorder(stream);
+  }
+
+  mediaRecorder.addEventListener("dataavailable", (event) => {
+    if (event.data && event.data.size) mediaChunks.push(event.data);
+  });
+  mediaRecorder.addEventListener("error", () => {
+    toast("Не удалось записать звук", true);
+    stopRecording(true);
+  });
+  mediaRecorder.addEventListener("stop", () => {
+    finishRecording();
+  });
+
+  try {
+    mediaRecorder.start();
+  } catch {
+    stopTracks();
+    micBusy = false;
+    toast("Не удалось включить микрофон", true);
+    return;
+  }
+
+  listening = true;
+  recordStartedAt = Date.now();
+  micBusy = false;
+  setMicUi("recording");
+  vibrate(10);
+  clearTimeout(recordTimer);
+  recordTimer = setTimeout(() => stopRecording(false), MAX_RECORD_MS);
+}
+
+function stopTracks() {
+  if (mediaStream) {
+    for (const track of mediaStream.getTracks()) {
+      try { track.stop(); } catch {}
+    }
+  }
+  mediaStream = null;
+}
+
+function stopRecording(cancel = false) {
+  clearTimeout(recordTimer);
+  recordTimer = null;
+  if (cancel) recordCancelled = true;
+  if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    try { mediaRecorder.stop(); } catch { finishRecording(); }
+    return;
+  }
+  if (cancel) {
+    listening = false;
+    micBusy = false;
+    setMicUi("idle");
+    stopTracks();
+  }
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      resolve(result.slice(result.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(new Error("Не удалось прочитать запись"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function uploadAndTranscribe(base64, mime) {
+  if (base64.length > MAX_AUDIO_CHARS) throw new Error("Запись слишком длинная");
+  const id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+  await api("/stt", {
+    method: "POST",
+    timeout: 20000,
+    body: JSON.stringify({ id, mime: String(mime || "audio/webm").split(";")[0] }),
+  });
+
+  const deadline = Date.now() + 120000;
+  for (let offset = 0; offset < base64.length; offset += AUDIO_CHUNK) {
+    if (Date.now() > deadline) throw new Error("Запись не отправилась вовремя");
+    const chunk = base64.slice(offset, offset + AUDIO_CHUNK);
+    const final = offset + AUDIO_CHUNK >= base64.length;
+    await api("/stt/" + encodeURIComponent(id), {
+      method: "PATCH",
+      timeout: 20000,
+      body: JSON.stringify({ offset, chunk, final }),
+    });
+  }
+
+  const data = await api("/stt/" + encodeURIComponent(id), { method: "POST", timeout: 90000 });
+  return String((data && data.text) || "").trim();
+}
+
+async function finishRecording() {
+  const elapsed = Date.now() - recordStartedAt;
+  const mime = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
+  const chunks = mediaChunks;
+  mediaChunks = [];
+  mediaRecorder = null;
+  listening = false;
+  stopTracks();
+  clearTimeout(recordTimer);
+  recordTimer = null;
+
+  if (recordCancelled) {
+    setMicUi("idle");
+    return;
+  }
+  if (elapsed < 500 || !chunks.length) {
+    setMicUi("idle");
+    toast("Слишком короткая запись — попробуйте ещё раз", true);
     els.quickInput.focus();
     return;
   }
 
-  if (listening) {
-    try { recognition.stop(); } catch {}
+  const blob = new Blob(chunks, { type: mime });
+  if (blob.size < 800) {
+    setMicUi("idle");
+    toast("Не расслышал — попробуйте ещё раз", true);
+    els.quickInput.focus();
+    return;
+  }
+
+  micBusy = true;
+  setMicUi("working");
+  try {
+    const base64 = await blobToBase64(blob);
+    const text = await uploadAndTranscribe(base64, mime);
+    if (text) {
+      els.quickInput.value = text;
+      syncParsedFields();
+      toast("Распознано: " + text);
+      vibrate(12);
+    } else {
+      toast("Речь не распознана — попробуйте ещё раз", true);
+    }
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else if (error.status === 503) toast("Распознавание на сервере не подключено. Используйте микрофон на клавиатуре.", true);
+    else toast("Не удалось распознать: " + error.message, true);
+  } finally {
+    micBusy = false;
+    setMicUi("idle");
+    els.quickInput.focus();
+  }
+}
+
+function startWebSpeech() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    toast("Браузер не поддерживает диктовку. Используйте микрофон на клавиатуре.", true);
+    els.quickInput.focus();
     return;
   }
 
@@ -1239,9 +1884,7 @@ function toggleMic() {
 
     recognition.onstart = () => {
       listening = true;
-      els.micBtn.classList.add("is-listening");
-      els.micBtn.setAttribute("aria-pressed", "true");
-      els.quickInput.placeholder = "Слушаю…";
+      setMicUi("recording");
       vibrate(10);
     };
 
@@ -1259,15 +1902,13 @@ function toggleMic() {
     recognition.onerror = (event) => {
       const messages = {
         "not-allowed": "Разрешите доступ к микрофону в настройках браузера",
-        "service-not-allowed": "Браузер запретил встроенную диктовку. Нажмите микрофон на клавиатуре телефона.",
+        "service-not-allowed": "Браузер запретил встроенную диктовку. Используйте микрофон на клавиатуре.",
         "no-speech": "Не расслышал — попробуйте ещё раз",
-        network: "Встроенная диктовка недоступна в этой сети. Нажмите микрофон на клавиатуре телефона.",
+        network: "Встроенная диктовка недоступна в этой сети. Используйте микрофон на клавиатуре.",
         "audio-capture": "Микрофон не найден",
       };
       const message = messages[event.error];
       if (message) toast(message, true);
-      // Встроенная диктовка в Chrome ходит на серверы Google. Если сеть их
-      // блокирует, остаётся микрофон на клавиатуре — сразу ставим курсор в поле.
       if (event.error === "network" || event.error === "service-not-allowed" || event.error === "not-allowed") {
         els.quickInput.focus();
       }
@@ -1275,17 +1916,31 @@ function toggleMic() {
 
     recognition.onend = () => {
       listening = false;
-      els.micBtn.classList.remove("is-listening");
-      els.micBtn.setAttribute("aria-pressed", "false");
-      els.quickInput.placeholder = "Например: «Шестерёнка 4 шт, PETG, чёрный, срочно»";
+      setMicUi("idle");
       syncParsedFields();
       els.quickInput.focus();
     };
 
     recognition.start();
-  } catch (error) {
+  } catch {
     toast("Не удалось включить микрофон", true);
   }
+}
+
+function toggleMic() {
+  if (micBusy) return;
+
+  if (listening) {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") stopRecording();
+    else if (recognition) { try { recognition.stop(); } catch {} }
+    return;
+  }
+
+  if (canRecordAudio()) {
+    startRecording();
+    return;
+  }
+  startWebSpeech();
 }
 
 /* ── Меню и установка ────────────────────────────────────── */
@@ -1309,7 +1964,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "9";
+const SW_VERSION = "11";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
@@ -1349,12 +2004,16 @@ function bind() {
     els.detailsToggle.setAttribute("aria-expanded", String(open));
   });
 
-  for (const field of [els.fQty, els.fMaterial, els.fColor, els.fPriority]) {
+  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority]) {
+    if (!field) continue;
     const markDirty = () => { field.dataset.auto = "0"; };
     field.addEventListener("input", markDirty);
     field.addEventListener("change", markDirty);
     field.dataset.auto = "1";
   }
+
+  if (els.ePrice) els.ePrice.addEventListener("input", updateEditTotal);
+  if (els.eQty) els.eQty.addEventListener("input", updateEditTotal);
 
   els.photoBtn.addEventListener("click", () => els.fPhoto.click());
   els.fPhoto.addEventListener("change", (event) => {
@@ -1435,11 +2094,18 @@ function bind() {
 
   els.menuBtn.addEventListener("click", () => toggleMenu());
   els.menuPop.addEventListener("click", (event) => {
+    const themeButton = event.target.closest("[data-theme-choice]");
+    if (themeButton) {
+      applyTheme(themeButton.dataset.themeChoice);
+      return;
+    }
+
     const item = event.target.closest("[data-menu]");
     if (!item) return;
     toggleMenu(false);
     const action = item.dataset.menu;
     if (action === "refresh") refresh();
+    if (action === "archive") openArchive();
     if (action === "csv") exportCsv();
     if (action === "backup") exportJson();
     if (action === "restore") restoreInput.click();
@@ -1471,6 +2137,36 @@ function bind() {
   els.editForm.addEventListener("submit", saveEdit);
   els.deleteBtn.addEventListener("click", deletePart);
 
+  els.archive.addEventListener("click", (event) => {
+    if (event.target === els.archive) { closeArchive(); return; }
+  });
+  els.archiveClose.addEventListener("click", closeArchive);
+  els.archive.addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-archive-tab]");
+    if (tab) { switchArchiveTab(tab.dataset.archiveTab); return; }
+
+    const edit = event.target.closest("[data-model-edit]");
+    if (edit) {
+      const row = edit.closest("[data-model-id]");
+      if (row) startEditModel(row.dataset.modelId);
+      return;
+    }
+    const modelDelete = event.target.closest("[data-model-delete]");
+    if (modelDelete) {
+      const row = modelDelete.closest("[data-model-id]");
+      if (row) removeArchiveItem("model", row.dataset.modelId);
+      return;
+    }
+    const colorDelete = event.target.closest("[data-color-delete]");
+    if (colorDelete) {
+      const row = colorDelete.closest("[data-color-id]");
+      if (row) removeArchiveItem("color", row.dataset.colorId);
+    }
+  });
+  els.modelForm.addEventListener("submit", saveModel);
+  els.modelCancel.addEventListener("click", resetModelForm);
+  els.colorForm.addEventListener("submit", saveColor);
+
   els.lightbox.addEventListener("click", closeLightbox);
   els.lightboxClose.addEventListener("click", closeLightbox);
 
@@ -1484,6 +2180,7 @@ function bind() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       if (!els.lightbox.hidden) { closeLightbox(); return; }
+      if (!els.archive.hidden) { closeArchive(); return; }
       if (!els.modal.hidden) { closeModal(); return; }
       if (!els.menuPop.hidden) { toggleMenu(false); return; }
       if (!els.login.hidden && state.key) { hideLogin(); return; }
@@ -1494,7 +2191,7 @@ function bind() {
       event.preventDefault();
       els.search.focus();
     }
-    if (!typing && (event.key === "n" || event.key === "т") && els.modal.hidden && els.login.hidden) {
+    if (!typing && (event.key === "n" || event.key === "т") && els.modal.hidden && els.archive.hidden && els.login.hidden) {
       event.preventDefault();
       els.quickInput.focus();
     }
@@ -1533,6 +2230,7 @@ function init() {
     details: $("#details"),
     preview: $("#parse-preview"),
     fQty: $("#f-qty"),
+    fPrice: $("#f-price"),
     fMaterial: $("#f-material"),
     fColor: $("#f-color"),
     fPriority: $("#f-priority"),
@@ -1550,6 +2248,9 @@ function init() {
     progressText: $("#progress-text"),
     filterChips: $("#filter-chips"),
     listCount: $("#list-count"),
+    listTotal: $("#list-total"),
+    colorsList: $("#colors-list"),
+    colorOptions: $("#color-options"),
     search: $("#search"),
     sort: $("#sort"),
     selectAll: $("#select-all"),
@@ -1563,6 +2264,8 @@ function init() {
     editPhoto: $("#edit-photo"),
     eName: $("#e-name"),
     eQty: $("#e-qty"),
+    ePrice: $("#e-price"),
+    eTotal: $("#e-total"),
     eMaterial: $("#e-material"),
     eColor: $("#e-color"),
     ePriority: $("#e-priority"),
@@ -1572,6 +2275,22 @@ function init() {
     eMeta: $("#e-meta"),
     cancelBtn: $("#cancel-btn"),
     deleteBtn: $("#delete-btn"),
+    archive: $("#archive"),
+    archiveClose: $("#archive-close"),
+    archiveModels: $("#archive-models"),
+    archiveColors: $("#archive-colors"),
+    modelForm: $("#model-form"),
+    modelCancel: $("#model-cancel"),
+    modelSubmit: $("#model-submit"),
+    mName: $("#m-name"),
+    mPrice: $("#m-price"),
+    mMaterial: $("#m-material"),
+    mColor: $("#m-color"),
+    mLink: $("#m-link"),
+    modelsList: $("#models-list"),
+    colorForm: $("#color-form"),
+    cName: $("#c-name"),
+    cHex: $("#c-hex"),
     login: $("#login"),
     loginForm: $("#login-form"),
     keyInput: $("#key-input"),
@@ -1593,7 +2312,10 @@ function init() {
     event.target.value = "";
   });
 
+  initTheme();
   bind();
+  renderDatalists();
+  renderArchive();
   render();
   setSync("loading");
 

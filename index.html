@@ -7,6 +7,17 @@
   <meta name="description" content="Личная таблица деталей для 3D-печати: добавление голосом с телефона, статусы и список того, что уже напечатано.">
   <meta name="pp-api" content="https://print-parts.zhagr.workers.dev">
   <title>Детали на печать</title>
+  <script>
+    // Тема применяется до отрисовки, чтобы не было вспышки светлого фона.
+    (function () {
+      try {
+        var pref = localStorage.getItem("pp_theme") || "system";
+        var dark = pref === "dark" || (pref !== "light" && window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.documentElement.style.colorScheme = dark ? "dark" : "light";
+      } catch (error) {}
+    })();
+  </script>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-180.png">
@@ -14,6 +25,17 @@
     /* Критический минимум: страница остаётся читаемой, даже если styles.css
        не догрузился из-за нестабильной сети. */
     :root { color-scheme: light; }
+    :root[data-theme="dark"] { color-scheme: dark; }
+    :root[data-theme="dark"] body { background: #0e1116; color: #e9ecf1; }
+    :root[data-theme="dark"] .topbar { background: #171c24; border-color: #262d38; }
+    :root[data-theme="dark"] .add-card,
+    :root[data-theme="dark"] .login-card { background: #171c24; border-color: #262d38; }
+    :root[data-theme="dark"] .brand-sub,
+    :root[data-theme="dark"] .hint,
+    :root[data-theme="dark"] .mic-hint { color: #9aa3b2; }
+    :root[data-theme="dark"] .quick-input,
+    :root[data-theme="dark"] .login-card input { background: #1c222b; border-color: #333c49; color: #e9ecf1; }
+    :root[data-theme="dark"] .ghost { background: #171c24; border-color: #333c49; color: #e9ecf1; }
     [hidden] { display: none !important; }
     *, *::before, *::after { box-sizing: border-box; }
     body { margin: 0; background: #f4f5f7; color: #171b22; font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; line-height: 1.45; }
@@ -46,7 +68,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=9">
+  <link rel="stylesheet" href="styles.css?v=11">
 </head>
 <body>
   <div class="app">
@@ -74,6 +96,14 @@
       </div>
       <div class="menu-pop" id="menu-pop" hidden>
         <button type="button" data-menu="refresh">Обновить данные</button>
+        <button type="button" data-menu="archive">Архив моделей и цветов</button>
+        <hr>
+        <p class="menu-label">Тема</p>
+        <div class="theme-row" role="group" aria-label="Тема оформления">
+          <button type="button" data-theme-choice="light">Светлая</button>
+          <button type="button" data-theme-choice="dark">Тёмная</button>
+          <button type="button" data-theme-choice="system">Авто</button>
+        </div>
         <hr>
         <button type="button" data-menu="csv">Скачать CSV (Excel)</button>
         <button type="button" data-menu="backup">Резервная копия (JSON)</button>
@@ -81,7 +111,7 @@
         <hr>
         <button type="button" data-menu="change-key">Сменить ключ на этом устройстве</button>
         <button type="button" data-menu="logout">Выйти</button>
-        <p class="menu-hint">Версия 1.0 · данные в облаке</p>
+        <p class="menu-hint">Версия 1.1 · архив, цены, тёмная тема</p>
       </div>
     </header>
 
@@ -100,7 +130,7 @@
             </svg>
           </button>
         </div>
-        <p class="mic-hint">Если диктовка в приложении не запускается — нажмите микрофон на клавиатуре телефона.</p>
+        <p class="mic-hint" id="mic-hint">Диктовка распознаётся на сервере. Если не работает — нажмите микрофон на клавиатуре.</p>
         <div class="chips parse-preview" id="parse-preview" hidden></div>
         <div class="add-actions">
           <button class="ghost" id="details-toggle" type="button" aria-expanded="false">
@@ -120,12 +150,16 @@
               <input id="f-qty" type="number" inputmode="numeric" min="1" max="9999" value="1" data-auto="1">
             </label>
             <label class="field">
+              <span>Цена за шт, ₽</span>
+              <input id="f-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0" data-auto="1">
+            </label>
+            <label class="field">
               <span>Материал</span>
               <input id="f-material" list="materials-list" placeholder="PETG" data-auto="1">
             </label>
             <label class="field">
               <span>Цвет</span>
-              <input id="f-color" list="colors-list" placeholder="чёрный" data-auto="1">
+              <input id="f-color" list="color-options" placeholder="чёрный" data-auto="1">
             </label>
             <label class="field">
               <span>Приоритет</span>
@@ -186,6 +220,7 @@
           <div class="list-title">
             <h2 id="list-title">Список</h2>
             <span class="list-count" id="list-count"></span>
+            <span class="list-total" id="list-total"></span>
           </div>
           <div class="list-tools">
             <label class="search">
@@ -213,6 +248,7 @@
           <span></span>
           <span>Деталь</span>
           <span class="col-qty">Кол-во</span>
+          <span class="col-price">Цена</span>
           <span>Статус</span>
           <span></span>
         </div>
@@ -266,6 +302,14 @@
             <input id="e-qty" type="number" inputmode="numeric" min="1" max="9999">
           </label>
           <label class="field">
+            <span>Цена за шт, ₽</span>
+            <input id="e-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0">
+          </label>
+          <label class="field">
+            <span>Сумма</span>
+            <output id="e-total" class="field-output">0 ₽</output>
+          </label>
+          <label class="field">
             <span>Приоритет</span>
             <select id="e-priority">
               <option value="normal">Обычный</option>
@@ -279,7 +323,7 @@
           </label>
           <label class="field">
             <span>Цвет</span>
-            <input id="e-color" list="colors-list">
+            <input id="e-color" list="color-options">
           </label>
           <label class="field">
             <span>Статус</span>
@@ -310,6 +354,53 @@
           <button class="primary" type="submit">Сохранить</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Архив моделей и цветов -->
+  <div class="modal-overlay" id="archive" hidden>
+    <div class="modal-card archive-card" role="dialog" aria-modal="true" aria-labelledby="archive-title">
+      <div class="modal-head">
+        <h2 id="archive-title">Архив</h2>
+        <button class="icon-btn" id="archive-close" type="button" aria-label="Закрыть архив">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="archive-body">
+        <div class="archive-tabs" role="tablist" aria-label="Разделы архива">
+          <button type="button" class="active" data-archive-tab="models" role="tab">Модели и цены</button>
+          <button type="button" data-archive-tab="colors" role="tab">Цвета</button>
+        </div>
+
+        <section id="archive-models">
+          <form id="model-form" class="archive-form">
+            <input id="m-name" type="text" maxlength="200" placeholder="Название модели" required>
+            <label class="price-input">
+              <span>₽</span>
+              <input id="m-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Цена за шт">
+            </label>
+            <input id="m-material" list="materials-list" placeholder="Материал">
+            <input id="m-color" list="color-options" placeholder="Цвет">
+            <input id="m-link" class="wide" type="text" inputmode="url" placeholder="Ссылка на модель (необязательно)">
+            <div class="archive-form-actions">
+              <button class="ghost" id="model-cancel" type="button" hidden>Отмена</button>
+              <button class="primary" id="model-submit" type="submit">Добавить в архив</button>
+            </div>
+          </form>
+          <p class="archive-hint">При диктовке название, материал, цвет и цена подставятся из архива. Сумма заказа = цена × количество.</p>
+          <div id="models-list" class="archive-list"></div>
+        </section>
+
+        <section id="archive-colors" hidden>
+          <form id="color-form" class="archive-form color-form">
+            <input id="c-hex" type="color" value="#f97316" aria-label="Образец цвета">
+            <input id="c-name" type="text" maxlength="80" placeholder="Название цвета" required>
+            <button class="primary" type="submit">Добавить цвет</button>
+          </form>
+          <p class="archive-hint">Если продиктованного цвета нет в архиве, он добавится сам при сохранении детали.</p>
+          <div id="colors-list" class="archive-list"></div>
+        </section>
+      </div>
     </div>
   </div>
 
@@ -345,16 +436,9 @@
     <option value="PC"></option><option value="HIPS"></option><option value="PVA"></option>
     <option value="Смола"></option>
   </datalist>
-  <datalist id="colors-list">
-    <option value="Чёрный"></option><option value="Белый"></option><option value="Серый"></option>
-    <option value="Красный"></option><option value="Синий"></option><option value="Голубой"></option>
-    <option value="Зелёный"></option><option value="Жёлтый"></option><option value="Оранжевый"></option>
-    <option value="Прозрачный"></option><option value="Серебристый"></option><option value="Золотой"></option>
-    <option value="Розовый"></option><option value="Фиолетовый"></option><option value="Коричневый"></option>
-    <option value="Бежевый"></option><option value="Хаки"></option>
-  </datalist>
+  <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=9" defer></script>
+  <script src="app.js?v=11" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {
