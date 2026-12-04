@@ -70,7 +70,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=14">
+  <link rel="stylesheet" href="styles.css?v=15">
 </head>
 <body>
   <div class="app">
@@ -189,10 +189,21 @@
                   <option value="low">Когда-нибудь</option>
                 </select>
               </label>
-              <label class="field wide">
-                <span>Ссылка на модель</span>
-                <input id="f-link" type="text" inputmode="url" placeholder="printables.com/model/…">
+              <label class="field">
+                <span>Вес, г</span>
+                <input id="f-weight" type="number" inputmode="decimal" min="0" step="0.1" placeholder="0">
               </label>
+              <label class="field">
+                <span>Печать, мин</span>
+                <input id="f-print" type="number" inputmode="numeric" min="0" step="1" placeholder="0">
+              </label>
+              <div class="field wide">
+                <span>Ссылка на модель</span>
+                <div class="link-fetch">
+                  <input id="f-link" type="text" inputmode="url" placeholder="makerworld.com / thingiverse.com / printables.com">
+                  <button class="ghost" id="fetch-btn" type="button">Из ссылки</button>
+                </div>
+              </div>
               <label class="field wide">
                 <span>Заметка</span>
                 <textarea id="f-note" rows="2" placeholder="Например: сопло 0.4, нужны поддержки"></textarea>
@@ -204,6 +215,7 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.2"/></svg>
                     Добавить фото
                   </button>
+                  <button class="ghost" id="photo-url-btn" type="button">По ссылке</button>
                   <input id="f-photo" type="file" accept="image/*" hidden>
                   <div id="photo-preview" class="photo-preview"></div>
                 </div>
@@ -376,21 +388,6 @@
           </form>
           <div id="plastics-list" class="archive-list"></div>
         </section>
-
-        <section class="panel-card" aria-labelledby="colors-title">
-          <div class="panel-head">
-            <div>
-              <h2 id="colors-title">Палитра цветов</h2>
-              <span class="hint">Подсказки для пластиков и деталей. Новый цвет добавится сам при сохранении.</span>
-            </div>
-          </div>
-          <form id="color-form" class="archive-form color-form">
-            <input id="c-hex" type="color" value="#f97316" aria-label="Образец цвета">
-            <input id="c-name" type="text" maxlength="80" placeholder="Название цвета" required>
-            <button class="primary" type="submit">Добавить цвет</button>
-          </form>
-          <div id="colors-list" class="archive-list"></div>
-        </section>
       </section>
     </main>
   </div>
@@ -480,11 +477,22 @@
             <span>Заказ</span>
             <select id="e-order"></select>
           </label>
-          <div class="field meta-line" id="e-meta"></div>
-          <label class="field wide">
-            <span>Ссылка на модель</span>
-            <input id="e-link" type="text" inputmode="url" placeholder="https://…">
+          <label class="field">
+            <span>Вес, г</span>
+            <input id="e-weight" type="number" inputmode="decimal" min="0" step="0.1" placeholder="0">
           </label>
+          <label class="field">
+            <span>Печать, мин</span>
+            <input id="e-print" type="number" inputmode="numeric" min="0" step="1" placeholder="0">
+          </label>
+          <div class="field meta-line" id="e-meta"></div>
+          <div class="field wide">
+            <span>Ссылка на модель</span>
+            <div class="link-fetch">
+              <input id="e-link" type="text" inputmode="url" placeholder="https://…">
+              <button class="ghost" id="e-fetch-btn" type="button">Из ссылки</button>
+            </div>
+          </div>
           <label class="field wide">
             <span>Заметка</span>
             <textarea id="e-note" rows="3"></textarea>
@@ -537,7 +545,7 @@
   </datalist>
   <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=14" defer></script>
+  <script src="app.js?v=15" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {

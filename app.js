@@ -136,6 +136,19 @@ function clampPrinted(value, qty) {
   return Math.min(max, n);
 }
 
+// Вес в граммах и время печати в минутах: пустое или кривое значение = 0.
+function clampWeight(value) {
+  const n = Number(String(value ?? "").replace(",", "."));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(Math.min(99999, n) * 10) / 10;
+}
+
+function clampPrintMin(value) {
+  const n = Number(String(value ?? "").replace(",", "."));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(Math.min(999999, n));
+}
+
 function orderById(id) {
   return state.orders.find((order) => order.id === id) || null;
 }
@@ -148,6 +161,26 @@ function orderTitle(id) {
 function fmtMoney(value) {
   const n = clampPrice(value);
   return n.toLocaleString("ru-RU", { minimumFractionDigits: 0, maximumFractionDigits: 2 }) + " ₽";
+}
+
+function fmtWeight(grams) {
+  const g = clampWeight(grams);
+  if (!g) return "";
+  if (g >= 1000) {
+    const kg = Math.round(g / 100) / 10;
+    return kg.toLocaleString("ru-RU") + " кг";
+  }
+  return (Math.round(g * 10) / 10).toLocaleString("ru-RU") + " г";
+}
+
+function fmtPrintMin(minutes) {
+  const min = clampPrintMin(minutes);
+  if (!min) return "";
+  if (min < 60) return min + " мин";
+  const h = Math.floor(min / 60);
+  const m = Math.round(min % 60);
+  const hours = h + " " + plural(h, "час", "часа", "часов");
+  return m ? hours + " " + m + " мин" : hours;
 }
 
 function totalOf(part) {
@@ -332,6 +365,8 @@ async function api(path, options = {}) {
 const PHOTO_CHUNK = 12000;
 
 async function uploadPhoto(partId, dataUrl, onProgress) {
+  // Фото по прямой ссылке (https://…) уже сохранено в базе вместе с деталью.
+  if (/^https?:\/\//i.test(dataUrl)) return;
   const deadline = Date.now() + 90000;
   for (let offset = 0; offset < dataUrl.length; offset += PHOTO_CHUNK) {
     if (Date.now() > deadline) throw new Error("Фото не загрузилось вовремя");
@@ -772,6 +807,9 @@ function partRowHtml(part) {
   const total = totalOf(part);
   const printed = clampPrinted(part.printedQty, part.qty);
   const orderName = part.orderId ? orderTitle(part.orderId) : "";
+  const specs = [];
+  if (clampWeight(part.weight) > 0) specs.push(fmtWeight(part.weight));
+  if (clampPrintMin(part.printMin) > 0) specs.push(fmtPrintMin(part.printMin));
   const thumb = part.photo
     ? `<img src="${esc(part.photo)}" alt="" loading="lazy" data-photo>`
     : part.hasPhoto
@@ -792,6 +830,7 @@ function partRowHtml(part) {
         </div>
         <div class="p-meta">
           ${materialLine ? `<span class="badge mat">${esc(materialLine)}</span>` : ""}
+          ${specs.length ? `<span class="badge spec">${esc(specs.join(" · "))}</span>` : ""}
           ${orderName ? `<span class="badge order" title="${esc(orderName)}">${esc(orderName)}</span>` : ""}
           ${part.priority === "high" ? `<span class="badge prio high">${priority.label}</span>` : ""}
           ${part.priority === "low" ? `<span class="badge prio low">${priority.label}</span>` : ""}
@@ -1179,7 +1218,11 @@ async function addPart() {
     note: els.fNote.value.trim(),
     price: clampPrice(els.fPrice ? els.fPrice.value : 0),
     orderId: els.fOrder ? els.fOrder.value : "",
+    weight: clampWeight(els.fWeight ? els.fWeight.value : 0),
+    printMin: clampPrintMin(els.fPrint ? els.fPrint.value : 0),
   };
+  // Фото-ссылка из «Из ссылки» уходит сразу вместе с деталью, без побитовой загрузки.
+  if (photo && /^https?:\/\//i.test(photo)) payload.photo = photo;
 
   state.busy = true;
   els.addBtn.disabled = true;
@@ -1236,6 +1279,8 @@ function resetAddForm() {
   if (els.fOrder) els.fOrder.value = "";
   els.fLink.value = "";
   els.fNote.value = "";
+  if (els.fWeight) els.fWeight.value = "";
+  if (els.fPrint) els.fPrint.value = "";
   els.fPhoto.value = "";
   els.photoPreview.innerHTML = "";
   state.pendingPhoto = "";
@@ -1277,6 +1322,103 @@ function loadImage(file) {
     image.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Не удалось прочитать изображение")); };
     image.src = url;
   });
+}
+
+/* ── «Из ссылки»: название, фото, вес и время печати с сайта модели ── */
+
+let fetchingLink = false;
+
+function pickPhotoByUrl(target) {
+  const url = prompt("Вставьте ссылку на картинку (https://…)");
+  const clean = String(url || "").trim();
+  if (!clean) return;
+  if (!/^https?:\/\//i.test(clean)) {
+    toast("Нужна ссылка, начинающаяся с http", true);
+    return;
+  }
+  if (target === "edit") {
+    state.editPhoto = clean;
+    state.editKeepPhoto = false;
+    renderEditPhoto();
+  } else {
+    state.pendingPhoto = clean;
+    els.photoPreview.innerHTML = `<img src="${esc(clean)}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
+  }
+  toast("Фото добавлено по ссылке");
+}
+
+async function fetchFromLink(link, target) {
+  if (!link || !/^https?:\/\//i.test(link) && !/^[\w.-]+\.\w{2,}/.test(link)) {
+    toast("Вставьте ссылку на модель Maker World, Thingiverse или Printables", true);
+    return;
+  }
+  if (fetchingLink) return;
+  fetchingLink = true;
+  const button = target === "edit" ? els.eFetchBtn : els.fetchBtn;
+  if (button) { button.disabled = true; button.textContent = "Загружаю…"; }
+  setSync("saving");
+  try {
+    const data = await api("/fetch-model?url=" + encodeURIComponent(link), { timeout: 45000 });
+    applyModelInfo(data, target);
+    toast("Данные модели подставлены");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else toast(error.message || "Не удалось получить данные по ссылке", true);
+  } finally {
+    fetchingLink = false;
+    setSync("ok");
+    if (button) { button.disabled = false; button.textContent = "Из ссылки"; }
+  }
+}
+
+function applyModelInfo(info, target) {
+  if (!info || typeof info !== "object") return;
+
+  if (info.photo) {
+    // Скачиваем картинку через прокси и превращаем в data URL,
+    // чтобы фото жило в базе как обычное фото детали.
+    const proxied = API_ORIGIN + "/api/image-proxy?url=" + encodeURIComponent(info.photo);
+    fetch(proxied)
+      .then((response) => {
+        if (!response.ok) throw new Error("proxy " + response.status);
+        return response.blob();
+      })
+      .then(async (blob) => {
+        const dataUrl = await compressImage(blob);
+        if (target === "edit") {
+          state.editPhoto = dataUrl;
+          state.editKeepPhoto = false;
+          renderEditPhoto();
+        } else {
+          state.pendingPhoto = dataUrl;
+          els.photoPreview.innerHTML = `<img src="${dataUrl}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
+        }
+      })
+      .catch(() => {
+        // Прокси не сработал — показываем картинку по прямой ссылке,
+        // сервер сохранит её как URL (он это умеет).
+        if (target === "edit") {
+          state.editPhoto = info.photo;
+          state.editKeepPhoto = false;
+          renderEditPhoto();
+        } else {
+          state.pendingPhoto = info.photo;
+          els.photoPreview.innerHTML = `<img src="${info.photo}" alt="Фото детали">`;
+        }
+      });
+  }
+
+  if (info.name) {
+    const nameField = target === "edit" ? els.eName : els.quickInput;
+    const current = nameField.value.trim();
+    // Не затираем то, что человек уже ввёл руками.
+    if (!current || current === info.name) nameField.value = info.name;
+  }
+
+  const weightField = target === "edit" ? els.eWeight : els.fWeight;
+  const printField = target === "edit" ? els.ePrint : els.fPrint;
+  if (weightField && clampWeight(info.weight) > 0) weightField.value = String(clampWeight(info.weight));
+  if (printField && clampPrintMin(info.printMin) > 0) printField.value = String(clampPrintMin(info.printMin));
 }
 
 async function pickPhoto(file, target) {
@@ -1412,6 +1554,8 @@ async function openEdit(id) {
   }
   if (els.eOrder) els.eOrder.value = part.orderId || "";
   if (els.ePrice) els.ePrice.value = clampPrice(part.price) > 0 ? String(clampPrice(part.price)) : "";
+  if (els.eWeight) els.eWeight.value = clampWeight(part.weight) > 0 ? String(clampWeight(part.weight)) : "";
+  if (els.ePrint) els.ePrint.value = clampPrintMin(part.printMin) > 0 ? String(clampPrintMin(part.printMin)) : "";
   updateEditTotal();
   updateEditPrinted();
   els.eMaterial.value = part.material || "";
@@ -1460,6 +1604,7 @@ function renderEditPhoto() {
         <img src="${esc(state.editPhoto)}" alt="Фото детали" data-edit-photo>
         <div class="photo-actions">
           <button type="button" class="ghost" data-photo-change>Заменить фото</button>
+          <button type="button" class="ghost" data-photo-url>По ссылке</button>
           <button type="button" class="ghost danger" data-photo-remove>Удалить фото</button>
         </div>
       </div>
@@ -1470,6 +1615,7 @@ function renderEditPhoto() {
         <span class="badge">Фото есть</span>
         <div class="photo-actions">
           <button type="button" class="ghost" data-photo-change>Заменить фото</button>
+          <button type="button" class="ghost" data-photo-url>По ссылке</button>
           <button type="button" class="ghost danger" data-photo-remove>Удалить фото</button>
         </div>
       </div>
@@ -1480,6 +1626,7 @@ function renderEditPhoto() {
         <span class="badge">Без фото</span>
         <div class="photo-actions">
           <button type="button" class="ghost" data-photo-change>Добавить фото</button>
+          <button type="button" class="ghost" data-photo-url>По ссылке</button>
         </div>
       </div>
       <input type="file" id="edit-photo-input" accept="image/*" hidden>`;
@@ -1487,6 +1634,7 @@ function renderEditPhoto() {
 
   const input = $("#edit-photo-input", els.editPhoto);
   $("[data-photo-change]", els.editPhoto)?.addEventListener("click", () => input.click());
+  $("[data-photo-url]", els.editPhoto)?.addEventListener("click", () => pickPhotoByUrl("edit"));
   $("[data-photo-remove]", els.editPhoto)?.addEventListener("click", () => {
     state.editPhoto = "";
     state.editKeepPhoto = false;
@@ -1530,8 +1678,12 @@ async function saveEdit(event) {
     note: els.eNote.value.trim(),
     price: clampPrice(els.ePrice ? els.ePrice.value : 0),
     orderId: els.eOrder ? els.eOrder.value : "",
+    weight: clampWeight(els.eWeight ? els.eWeight.value : 0),
+    printMin: clampPrintMin(els.ePrint ? els.ePrint.value : 0),
   };
   if (!newPhoto && !state.editKeepPhoto) payload.photo = "";
+  // Фото-ссылка уходит прямо в PATCH без побитовой загрузки.
+  else if (newPhoto && /^https?:\/\//i.test(newPhoto)) payload.photo = newPhoto;
   if (!payload.name) { toast("Укажите название", true); els.eName.focus(); return; }
 
   setSync("saving");
@@ -1545,7 +1697,7 @@ async function saveEdit(event) {
     const part = data.part;
     replacePart(part);
     if (payload.color) rememberColor(payload.color);
-    if (photoChanged) {
+    if (photoChanged && !/^https?:\/\//i.test(newPhoto)) {
       queuePhotoUpload(part, newPhoto, {
         photo: (current && current.photo) || "",
         hasPhoto: Boolean(current && current.hasPhoto),
@@ -1731,7 +1883,7 @@ function csvCell(value) {
 
 function exportCsv() {
   if (!state.parts.length) { toast("Список пуст"); return; }
-  const rows = [["Название", "Заказ", "Срок заказа", "Количество", "Напечатано", "Цена за шт", "Сумма", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Дата печати"]];
+  const rows = [["Название", "Заказ", "Срок заказа", "Количество", "Напечатано", "Цена за шт", "Сумма", "Материал", "Цвет", "Вес, г", "Печать, мин", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Дата печати"]];
   const sorted = [...state.parts].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   for (const part of sorted) {
     const order = part.orderId ? state.orders.find((item) => item.id === part.orderId) : null;
@@ -1745,6 +1897,8 @@ function exportCsv() {
       totalOf(part),
       part.material,
       part.color,
+      clampWeight(part.weight) || "",
+      clampPrintMin(part.printMin) || "",
       PRIORITY[part.priority]?.label || part.priority,
       STATUS[part.status]?.label || part.status,
       part.link,
@@ -1886,7 +2040,7 @@ function renderDatalists() {
 }
 
 function renderArchive() {
-  if (!els.modelsList || !els.colorsList) return;
+  if (!els.modelsList) return;
 
   els.modelsList.innerHTML = state.models.length
     ? state.models.map((model) => `
@@ -1909,19 +2063,6 @@ function renderArchive() {
         </div>
       </div>`).join("")
     : `<p class="archive-empty">В архиве пока нет моделей. Добавьте первую — и при диктовке подставится цена.</p>`;
-
-  els.colorsList.innerHTML = state.colors.length
-    ? state.colors.map((color) => `
-      <div class="archive-item color-item" data-color-id="${esc(color.id)}">
-        <span class="color-dot" style="background:${esc(color.hex || "#cbd5e1")}"></span>
-        <div class="archive-item-main"><b>${esc(color.name)}</b><span>${esc(color.hex || "без образца")}</span></div>
-        <div class="archive-item-actions">
-          <button type="button" class="icon-btn danger" data-color-delete aria-label="Удалить ${esc(color.name)}">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg>
-          </button>
-        </div>
-      </div>`).join("")
-    : `<p class="archive-empty">Цветов пока нет. Продиктованный цвет добавится сам или добавьте его здесь.</p>`;
 }
 
 function upsertOrder(order) {
@@ -2195,32 +2336,6 @@ async function saveModel(event) {
       renderTabs();
       resetModelForm();
       toast(id ? "Модель обновлена" : "Модель добавлена в архив");
-    }
-    setSync("ok");
-  } catch (error) {
-    setSync("ok");
-    if (error.status === 401) showLogin();
-    else toast(error.message, true);
-  }
-}
-
-async function saveColor(event) {
-  event.preventDefault();
-  const name = els.cName.value.trim();
-  if (!name) { els.cName.focus(); return; }
-  setSync("saving");
-  try {
-    const data = await api("/colors", {
-      method: "POST",
-      body: JSON.stringify({ name, hex: els.cHex.value }),
-    });
-    if (data && data.color) {
-      upsertColor(data.color);
-      persistCache();
-      renderArchive();
-      renderDatalists();
-      els.cName.value = "";
-      toast("Цвет добавлен");
     }
     setSync("ok");
   } catch (error) {
@@ -2651,6 +2766,7 @@ function bind() {
   }
 
   els.photoBtn.addEventListener("click", () => els.fPhoto.click());
+  if (els.photoUrlBtn) els.photoUrlBtn.addEventListener("click", () => pickPhotoByUrl("add"));
   els.fPhoto.addEventListener("change", (event) => {
     pickPhoto(event.target.files[0], "add");
     event.target.value = "";
@@ -2848,18 +2964,11 @@ function bind() {
       }
     });
   }
-  if (els.colorsList) {
-    els.colorsList.addEventListener("click", (event) => {
-      const colorDelete = event.target.closest("[data-color-delete]");
-      if (colorDelete) {
-        const row = colorDelete.closest("[data-color-id]");
-        if (row) removeArchiveItem("color", row.dataset.colorId);
-      }
-    });
-  }
   els.modelForm.addEventListener("submit", saveModel);
   els.modelCancel.addEventListener("click", resetModelForm);
-  els.colorForm.addEventListener("submit", saveColor);
+
+  if (els.fetchBtn) els.fetchBtn.addEventListener("click", () => fetchFromLink(els.fLink.value.trim(), "add"));
+  if (els.eFetchBtn) els.eFetchBtn.addEventListener("click", () => fetchFromLink(els.eLink.value.trim(), "edit"));
 
   els.lightbox.addEventListener("click", closeLightbox);
   els.lightboxClose.addEventListener("click", closeLightbox);
@@ -2931,9 +3040,13 @@ function init() {
     fPriority: $("#f-priority"),
     fOrder: $("#f-order"),
     fLink: $("#f-link"),
+    fetchBtn: $("#fetch-btn"),
+    fWeight: $("#f-weight"),
+    fPrint: $("#f-print"),
     fNote: $("#f-note"),
     fPhoto: $("#f-photo"),
     photoBtn: $("#photo-btn"),
+    photoUrlBtn: $("#photo-url-btn"),
     photoPreview: $("#photo-preview"),
     stats: $("#stats"),
     countNeeded: $("#count-needed"),
@@ -2945,7 +3058,6 @@ function init() {
     filterChips: $("#filter-chips"),
     listCount: $("#list-count"),
     listTotal: $("#list-total"),
-    colorsList: $("#colors-list"),
     colorOptions: $("#color-options"),
     search: $("#search"),
     sort: $("#sort"),
@@ -2971,6 +3083,9 @@ function init() {
     eStatus: $("#e-status"),
     eOrder: $("#e-order"),
     eLink: $("#e-link"),
+    eFetchBtn: $("#e-fetch-btn"),
+    eWeight: $("#e-weight"),
+    ePrint: $("#e-print"),
     eNote: $("#e-note"),
     eMeta: $("#e-meta"),
     cancelBtn: $("#cancel-btn"),
@@ -3006,9 +3121,6 @@ function init() {
     mMaterial: $("#m-material"),
     mLink: $("#m-link"),
     modelsList: $("#models-list"),
-    colorForm: $("#color-form"),
-    cName: $("#c-name"),
-    cHex: $("#c-hex"),
     login: $("#login"),
     loginForm: $("#login-form"),
     keyInput: $("#key-input"),
