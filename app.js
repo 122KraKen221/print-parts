@@ -154,6 +154,16 @@ function totalOf(part) {
   return clampPrice((Number(part.price) || 0) * (Number(part.qty) || 0));
 }
 
+// Пластик ищется по материалу и цвету без учёта регистра, «ё» и знаков.
+function findPlastic(name, color) {
+  const nameKey = normalizeKey(name);
+  const colorKey = normalizeKey(color);
+  if (!nameKey && !colorKey) return null;
+  return state.plastics.find(
+    (plastic) => normalizeKey(plastic.name) === nameKey && normalizeKey(plastic.color) === colorKey
+  ) || null;
+}
+
 function normalizeKey(value) {
   return String(value || "")
     .toLowerCase()
@@ -179,9 +189,7 @@ function archiveNameRx(name) {
       const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[её]/gi, "[её]");
       // Последняя гласная и согласная делаются необязательными: «кнопка» в
       // речи прозвучит как «кнопку», «шестерёнка» — как «шестерёнку».
-      return escaped.replace(/([а-яё])([а-яё])$/iu, (_all, a, b) => {
-        return "[" + a + "а-яё]*[" + b + "а-яё]*";
-      });
+      return escaped.replace(/([а-яё])([а-яё])$/iu, "[а-яё]*[а-яё]*");
     });
   if (!words.length) return null;
   return new RegExp(`(?<![${CYR}a-z])${words.join("\\s+")}(?![${CYR}a-z])`, "iu");
@@ -579,7 +587,6 @@ function parsePhrase(text) {
     result.modelId = model.id;
     result.modelName = model.name;
     result.material = model.material || "";
-    result.color = model.color || "";
     result.link = model.link || "";
     result.price = clampPrice(model.price);
     s = s.replace(modelMatch.match[0], " ");
@@ -911,9 +918,30 @@ function orderStats(orderId) {
   return { parts, qty, printed, sum };
 }
 
+function dueInfo(order) {
+  if (!order.dueDate) return null;
+  const due = new Date(order.dueDate + "T00:00:00");
+  if (Number.isNaN(due.getTime())) return null;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const days = Math.round((due - today) / 86400000);
+  let text;
+  if (days < 0) {
+    text = "просрочен на " + Math.abs(days) + " " + plural(Math.abs(days), "день", "дня", "дней");
+  } else if (days === 0) {
+    text = "сдать сегодня";
+  } else if (days === 1) {
+    text = "сдать завтра";
+  } else {
+    text = "до " + due.toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
+  }
+  return { text, cls: days < 0 ? "overdue" : days <= 2 ? "soon" : "" };
+}
+
 function orderCardHtml(order, archived) {
   const stats = orderStats(order.id);
   const progress = stats.qty ? Math.round((stats.printed / stats.qty) * 100) : 0;
+  const due = dueInfo(order);
   const partsHtml = stats.parts.length
     ? stats.parts.map((part) => `
         <button type="button" class="order-part${part.status === "done" ? " is-done" : ""}" data-order-part="${esc(part.id)}">
@@ -933,6 +961,7 @@ function orderCardHtml(order, archived) {
         <div class="order-title-wrap">
           <div class="order-title">${esc(order.title)}</div>
           <span class="order-meta">${stats.parts.length} ${plural(stats.parts.length, "деталь", "детали", "деталей")} · ${stats.qty} шт · ${esc(fmtMoney(stats.sum))}</span>
+          ${due ? `<span class="order-due ${due.cls}">${esc(due.text)}</span>` : ""}
           ${order.note ? `<div class="order-note">${esc(order.note)}</div>` : ""}
         </div>
         <div class="order-actions">${actions}</div>
@@ -1059,6 +1088,67 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// После добавления детали пополняем архивы: модель с таким названием и
+// пластик с такой парой «материал + цвет» создаются, если их ещё нет.
+async function syncPartArchives(part) {
+  if (!state.key) return;
+  const tasks = [];
+
+  const modelExists = state.models.some(
+    (model) => normalizeKey(model.name) === normalizeKey(part.name)
+  );
+  if (!modelExists && part.name) {
+    tasks.push(
+      api("/models", {
+        method: "POST",
+        body: JSON.stringify({
+          name: part.name,
+          price: part.price,
+          material: part.material,
+          link: part.link,
+        }),
+      })
+        .then((data) => {
+          if (!data || !data.model) return;
+          upsertModel(data.model);
+          sortArchive();
+          persistCache();
+          renderArchive();
+          renderTabs();
+          renderDatalists();
+        })
+        .catch(() => {})
+    );
+  }
+
+  const plasticExists = Boolean(findPlastic(part.material, part.color));
+  if (!plasticExists && part.material) {
+    const palette = state.colors.find(
+      (color) => normalizeKey(color.name) === normalizeKey(part.color)
+    );
+    tasks.push(
+      api("/plastics", {
+        method: "POST",
+        body: JSON.stringify({
+          name: part.material,
+          color: part.color,
+          hex: palette ? palette.hex : "",
+        }),
+      })
+        .then((data) => {
+          if (!data || !data.plastic) return;
+          upsertPlastic(data.plastic);
+          persistCache();
+          renderPlastics();
+          renderTabs();
+        })
+        .catch(() => {})
+    );
+  }
+
+  if (tasks.length) await Promise.allSettled(tasks);
+}
+
 async function addPart() {
   if (state.busy) return;
   const raw = els.quickInput.value.trim();
@@ -1071,13 +1161,17 @@ async function addPart() {
   const parsed = parsePhrase(raw);
   const photo = state.pendingPhoto;
   const partId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+  const typedMaterial = els.fMaterial.value.trim();
+  const typedColor = els.fColor.value.trim();
+  const plastic = findPlastic(typedMaterial, typedColor);
   const payload = {
     id: partId,
     name: parsed.name || raw,
     qty: clampQty(els.fQty.value),
     printedQty: 0,
-    material: els.fMaterial.value.trim(),
-    color: els.fColor.value.trim(),
+    // Если такой пластик уже есть, берём его написание, чтобы не плодить дубли.
+    material: plastic ? plastic.name : typedMaterial,
+    color: plastic ? plastic.color || typedColor : typedColor,
     priority: els.fPriority.value,
     status: "needed",
     link: els.fLink.value.trim(),
@@ -1110,6 +1204,7 @@ async function addPart() {
     const part = data.part;
     if (!state.parts.some((item) => item.id === part.id)) state.parts.unshift(part);
     if (payload.color) rememberColor(payload.color);
+    void syncPartArchives(part);
     if (photo) queuePhotoUpload(part, photo);
     state.lastSync = new Date();
     persistCache();
@@ -1635,12 +1730,14 @@ function csvCell(value) {
 
 function exportCsv() {
   if (!state.parts.length) { toast("Список пуст"); return; }
-  const rows = [["Название", "Заказ", "Количество", "Напечатано", "Цена за шт", "Сумма", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Дата печати"]];
+  const rows = [["Название", "Заказ", "Срок заказа", "Количество", "Напечатано", "Цена за шт", "Сумма", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Дата печати"]];
   const sorted = [...state.parts].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   for (const part of sorted) {
+    const order = part.orderId ? state.orders.find((item) => item.id === part.orderId) : null;
     rows.push([
       part.name,
       part.orderId ? orderTitle(part.orderId) : "",
+      order && order.dueDate ? order.dueDate : "",
       part.qty,
       clampPrinted(part.printedQty, part.qty),
       clampPrice(part.price),
@@ -1795,7 +1892,7 @@ function renderArchive() {
       <div class="archive-item" data-model-id="${esc(model.id)}">
         <div class="archive-item-main">
           <b>${esc(model.name)}</b>
-          <span>${esc([model.material, model.color].filter(Boolean).join(" · ")) || "без параметров"}</span>
+          <span>${esc(model.material || "без параметров")}</span>
         </div>
         <div class="archive-item-price">
           <b>${esc(fmtMoney(model.price))}</b>
@@ -1844,6 +1941,7 @@ function resetOrderForm() {
   els.orderForm.reset();
   els.oTitle.value = "";
   els.oNote.value = "";
+  if (els.oDue) els.oDue.value = "";
   els.oCancel.hidden = true;
   els.oSubmit.textContent = "Создать заказ";
 }
@@ -1854,6 +1952,7 @@ function startEditOrder(id) {
   state.editingOrderId = id;
   els.oTitle.value = order.title;
   els.oNote.value = order.note || "";
+  if (els.oDue) els.oDue.value = order.dueDate || "";
   els.oCancel.hidden = false;
   els.oSubmit.textContent = "Сохранить";
   els.oTitle.focus();
@@ -1864,7 +1963,11 @@ async function saveOrder(event) {
   const title = els.oTitle.value.trim();
   if (!title) { els.oTitle.focus(); return; }
   const id = state.editingOrderId;
-  const payload = { title, note: els.oNote.value.trim() };
+  const payload = {
+    title,
+    note: els.oNote.value.trim(),
+    dueDate: els.oDue ? els.oDue.value : "",
+  };
 
   setSync("saving");
   try {
@@ -2046,7 +2149,6 @@ function resetModelForm() {
   if (!els.modelForm) return;
   els.modelForm.reset();
   els.mPrice.value = "";
-  els.mColor.value = "";
   els.mMaterial.value = "";
   els.mLink.value = "";
   els.modelCancel.hidden = true;
@@ -2060,7 +2162,6 @@ function startEditModel(id) {
   els.mName.value = model.name;
   els.mPrice.value = clampPrice(model.price) > 0 ? String(clampPrice(model.price)) : "";
   els.mMaterial.value = model.material || "";
-  els.mColor.value = model.color || "";
   els.mLink.value = model.link || "";
   els.modelCancel.hidden = false;
   els.modelSubmit.textContent = "Сохранить";
@@ -2076,7 +2177,6 @@ async function saveModel(event) {
     name,
     price: clampPrice(els.mPrice.value),
     material: els.mMaterial.value.trim(),
-    color: els.mColor.value.trim(),
     link: els.mLink.value.trim(),
   };
   const id = state.editingModelId;
@@ -2088,7 +2188,6 @@ async function saveModel(event) {
     });
     if (data && data.model) {
       upsertModel(data.model);
-      if (payload.color) rememberColor(payload.color);
       persistCache();
       renderArchive();
       renderDatalists();
@@ -2881,6 +2980,7 @@ function init() {
     orderForm: $("#order-form"),
     oTitle: $("#o-title"),
     oNote: $("#o-note"),
+    oDue: $("#o-due"),
     oCancel: $("#o-cancel"),
     oSubmit: $("#o-submit"),
     ordersActive: $("#orders-active"),
@@ -2903,7 +3003,6 @@ function init() {
     mName: $("#m-name"),
     mPrice: $("#m-price"),
     mMaterial: $("#m-material"),
-    mColor: $("#m-color"),
     mLink: $("#m-link"),
     modelsList: $("#models-list"),
     colorForm: $("#color-form"),

@@ -70,7 +70,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=12">
+  <link rel="stylesheet" href="styles.css?v=13">
 </head>
 <body>
   <div class="app">
@@ -98,7 +98,7 @@
       </div>
       <div class="menu-pop" id="menu-pop" hidden>
         <button type="button" data-menu="refresh">Обновить данные</button>
-        <button type="button" data-menu="models">Модели и цвета</button>
+        <button type="button" data-menu="archive">Модели и пластики</button>
         <hr>
         <p class="menu-label">Тема</p>
         <div class="theme-row" role="group" aria-label="Тема оформления">
@@ -113,7 +113,7 @@
         <hr>
         <button type="button" data-menu="change-key">Сменить ключ на этом устройстве</button>
         <button type="button" data-menu="logout">Выйти</button>
-        <p class="menu-hint">Версия 1.2 · заказы, пластики, учёт печати</p>
+        <p class="menu-hint">Версия 1.3 · модели, пластики, заказы и сроки</p>
       </div>
     </header>
 
@@ -148,6 +148,10 @@
           </div>
           <p class="mic-hint" id="mic-hint">Диктовка распознаётся на сервере. Если не работает — нажмите микрофон на клавиатуре.</p>
           <div class="chips parse-preview" id="parse-preview" hidden></div>
+          <div class="add-order-row">
+            <label class="add-order-label" for="f-order">Заказ</label>
+            <select id="f-order" class="add-order-select" aria-label="Заказ для новой детали"></select>
+          </div>
           <div class="add-actions">
             <button class="ghost" id="details-toggle" type="button" aria-expanded="false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
@@ -184,10 +188,6 @@
                   <option value="high">Срочно</option>
                   <option value="low">Когда-нибудь</option>
                 </select>
-              </label>
-              <label class="field">
-                <span>Заказ</span>
-                <select id="f-order"></select>
               </label>
               <label class="field wide">
                 <span>Ссылка на модель</span>
@@ -291,6 +291,10 @@
           <form id="order-form" class="inline-form">
             <input id="o-title" type="text" maxlength="200" placeholder="Название заказа" required>
             <input id="o-note" type="text" maxlength="2000" placeholder="Заметка (необязательно)">
+            <label class="due-field">
+              <span>Срок сдачи</span>
+              <input id="o-due" type="date">
+            </label>
             <div class="inline-form-actions">
               <button class="ghost" id="o-cancel" type="button" hidden>Отмена</button>
               <button class="primary" id="o-submit" type="submit">Создать заказ</button>
@@ -325,7 +329,7 @@
           <div class="panel-head">
             <div>
               <h2 id="models-title">Модели и цены</h2>
-              <span class="hint">Название, материал, цвет и цена подставятся при диктовке.</span>
+              <span class="hint">Название, материал и цена подставятся при диктовке. Цвет теперь хранится в пластике.</span>
             </div>
           </div>
           <form id="model-form" class="archive-form">
@@ -335,30 +339,14 @@
               <input id="m-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Цена за шт">
             </label>
             <input id="m-material" list="materials-list" placeholder="Материал">
-            <input id="m-color" list="color-options" placeholder="Цвет">
             <input id="m-link" class="wide" type="text" inputmode="url" placeholder="Ссылка на модель (необязательно)">
             <div class="archive-form-actions">
               <button class="ghost" id="model-cancel" type="button" hidden>Отмена</button>
               <button class="primary" id="model-submit" type="submit">Добавить в архив</button>
             </div>
           </form>
-          <p class="archive-hint">При диктовке название, материал, цвет и цена подставятся из архива. Сумма заказа = цена × количество.</p>
+          <p class="archive-hint">При диктовке название, материал и цена подставятся из модели. Сумма = цена × количество. Цвет берётся из пластика или из фразы.</p>
           <div id="models-list" class="archive-list"></div>
-        </section>
-
-        <section class="panel-card" aria-labelledby="colors-title">
-          <div class="panel-head">
-            <div>
-              <h2 id="colors-title">Цвета</h2>
-              <span class="hint">Если цвета нет в архиве, он добавится сам при сохранении.</span>
-            </div>
-          </div>
-          <form id="color-form" class="archive-form color-form">
-            <input id="c-hex" type="color" value="#f97316" aria-label="Образец цвета">
-            <input id="c-name" type="text" maxlength="80" placeholder="Название цвета" required>
-            <button class="primary" type="submit">Добавить цвет</button>
-          </form>
-          <div id="colors-list" class="archive-list"></div>
         </section>
       </section>
 
@@ -387,6 +375,21 @@
             </div>
           </form>
           <div id="plastics-list" class="archive-list"></div>
+        </section>
+
+        <section class="panel-card" aria-labelledby="colors-title">
+          <div class="panel-head">
+            <div>
+              <h2 id="colors-title">Палитра цветов</h2>
+              <span class="hint">Подсказки для пластиков и деталей. Новый цвет добавится сам при сохранении.</span>
+            </div>
+          </div>
+          <form id="color-form" class="archive-form color-form">
+            <input id="c-hex" type="color" value="#f97316" aria-label="Образец цвета">
+            <input id="c-name" type="text" maxlength="80" placeholder="Название цвета" required>
+            <button class="primary" type="submit">Добавить цвет</button>
+          </form>
+          <div id="colors-list" class="archive-list"></div>
         </section>
       </section>
     </main>
@@ -534,7 +537,7 @@
   </datalist>
   <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=12" defer></script>
+  <script src="app.js?v=13" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {
