@@ -75,6 +75,10 @@ let restoreInput = null;
 let lastAutoRefresh = 0;
 let themeMedia = null;
 const printedTimers = new Map();
+// Куда попадает диктовка: "part" | "model" | "plastic".
+let dictationTarget = "part";
+// Фото формы моделей: data URL или прямая ссылка.
+let modelPhoto = "";
 
 /* ── Утилиты ─────────────────────────────────────────────── */
 
@@ -606,12 +610,14 @@ const LOW_RX = RX("не\\s+срочно|неважно|не\\s+важно|ког
 const HIGH_RX = RX("срочно|очень\\s+важно|важно|асап|asap|high");
 const CMD_RX = /^\s*(?:добавь|добавить|напечатай|напечатать|запиши|записать|мне\s+нужно|нужно|надо)\s+/iu;
 const COLOR_MARK_RX = /(?:^|\s)(?:цвет|цвета|цветом)\s+([а-яёa-z][а-яёa-z\- ]{2,48})/iu;
+// Время печати: «2 часа 40 минут», «90 мин», «1ч». Минутная часть тянется за часами обязательно.
+const TIME_RX = /(?<!\d)\d{1,3}\s*(?:час(?:а|ов)?|ч\b|h\b)(?:\s*\d{1,2}\s*(?:мин(?:ут(?:ы|у)?)?|m(?:in)?))?|(?<!\d)\d{1,4}\s*(?:мин(?:ут(?:ы|у)?)?|m(?:in)?\b)/iu;
 
 function parsePhrase(text) {
   let s = " " + String(text || "").replace(/\s+/g, " ").trim() + " ";
   const result = {
     name: "", qty: 1, material: "", color: "", priority: "normal",
-    price: 0, link: "", modelId: "", modelName: "",
+    price: 0, link: "", weight: 0, printMin: 0, modelId: "", modelName: "",
   };
 
   // Сначала ищем модель из архива: её название, цена и параметры важнее
@@ -625,6 +631,8 @@ function parsePhrase(text) {
     result.material = model.material || "";
     result.link = model.link || "";
     result.price = clampPrice(model.price);
+    result.weight = clampWeight(model.weight);
+    result.printMin = clampPrintMin(model.printMin);
     s = s.replace(modelMatch.match[0], " ");
   }
 
@@ -638,6 +646,26 @@ function parsePhrase(text) {
   if (price) {
     result.price = clampPrice(price[1]);
     s = s.replace(price[0], " ");
+  }
+
+  // Вес печати: «250 грамм», «полкило».
+  const grams = s.match(/(?<!\d)(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:г\b|гр\b|грамм\w*|g\b)/iu);
+  if (grams) {
+    result.weight = clampWeight(grams[1]);
+    s = s.replace(grams[0], " ");
+  } else {
+    const kg = s.match(/(?<!\d)(\d{1,2}(?:[.,]\d{1,3})?)\s*(?:кг|kg)\b/iu);
+    if (kg) {
+      result.weight = clampWeight(Number(kg[1].replace(",", ".")) * 1000);
+      s = s.replace(kg[0], " ");
+    }
+  }
+
+  // Время печати: «2 часа 15 минут», «90 мин».
+  const time = s.match(TIME_RX);
+  if (time) {
+    result.printMin = clampPrintMin(spokenDurationToMinutes(time[0]));
+    s = s.replace(time[0], " ");
   }
 
   for (const [label, rx] of MATERIALS) {
@@ -871,9 +899,14 @@ function emptyHtml() {
 /* ── Вкладки, заказы и пластики ─────────────────────────── */
 
 function switchTab(tab) {
-  const valid = ["parts", "orders", "models", "plastics"];
+  const valid = ["parts", "models", "plastics"];
   const next = valid.includes(tab) ? tab : "parts";
   state.tab = next;
+  // Смена вкладки глушит активную диктовку: микрофон один на всё приложение.
+  if (listening && dictationTarget !== (next === "models" ? "model" : next === "plastics" ? "plastic" : "part")) {
+    dictationTarget = next === "models" ? "model" : next === "plastics" ? "plastic" : "part";
+    toggleMic();
+  }
   try { localStorage.setItem(LS_TAB, next); } catch {}
   for (const button of document.querySelectorAll("[data-tab]")) {
     const active = button.dataset.tab === next;
@@ -891,7 +924,6 @@ function renderTabs() {
     el.textContent = count ? String(count) : "";
     el.hidden = !count;
   };
-  setBadge(els.tabBadgeOrders, state.orders.filter((order) => order.status === "active").length);
   setBadge(els.tabBadgeModels, state.models.length);
   setBadge(els.tabBadgePlastics, state.plastics.length);
 }
@@ -1025,38 +1057,10 @@ function renderOrders() {
 
   els.ordersActive.innerHTML = active.length
     ? active.map((order) => orderCardHtml(order, false)).join("")
-    : `<p class="order-empty">Пока нет активных заказов. Создайте первый и добавьте в него детали.</p>`;
+    : `<p class="order-empty">Активных заказов нет. Соберите детали в заказ кнопкой «В заказ» над списком.</p>`;
   els.ordersDone.innerHTML = done.length
     ? done.map((order) => orderCardHtml(order, true)).join("")
     : `<p class="order-empty">В архиве пока пусто.</p>`;
-  renderUnassigned();
-}
-
-function renderUnassigned() {
-  if (!els.ordersUnassigned) return;
-  const known = new Set(state.orders.map((order) => order.id));
-  const list = state.parts.filter((part) => !part.orderId || !known.has(part.orderId));
-  if (!list.length) {
-    els.ordersUnassigned.innerHTML = `<p class="order-empty">Все детали распределены по заказам.</p>`;
-    return;
-  }
-  const active = state.orders
-    .filter((order) => order.status === "active")
-    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  const options = [`<option value="">Без заказа</option>`]
-    .concat(active.map((order) => `<option value="${esc(order.id)}">${esc(order.title)}</option>`))
-    .join("");
-  els.ordersUnassigned.innerHTML = list.map((part) => {
-    const meta = [part.material, part.color, part.qty + " шт"].filter(Boolean).join(" · ");
-    return `
-      <div class="unassigned-item" data-part-id="${esc(part.id)}">
-        <div class="unassigned-main">
-          <b>${esc(part.name)}</b>
-          <span>${esc(meta)}</span>
-        </div>
-        <select class="assign-order" data-assign-order aria-label="Заказ для ${esc(part.name)}">${options}</select>
-      </div>`;
-  }).join("");
 }
 
 function renderPlastics() {
@@ -1101,6 +1105,8 @@ function syncParsedFields() {
   if (parsed.qty > 1) chips.push(parsed.qty + " шт");
   if (parsed.material) chips.push(parsed.material);
   if (parsed.color) chips.push(parsed.color);
+  if (parsed.weight > 0) chips.push(fmtWeight(parsed.weight));
+  if (parsed.printMin > 0) chips.push(fmtPrintMin(parsed.printMin));
   if (parsed.price > 0) {
     const total = parsed.price * parsed.qty;
     chips.push(
@@ -1122,6 +1128,12 @@ function syncParsedFields() {
   if (els.fColor.dataset.auto !== "0") els.fColor.value = parsed.color;
   if (els.fPriority.dataset.auto !== "0") els.fPriority.value = parsed.priority;
   if (els.fLink && parsed.link && !els.fLink.value.trim()) els.fLink.value = parsed.link;
+  if (els.fWeight && els.fWeight.dataset.auto !== "0") {
+    els.fWeight.value = parsed.weight > 0 ? String(parsed.weight) : "";
+  }
+  if (els.fPrint && els.fPrint.dataset.auto !== "0") {
+    els.fPrint.value = parsed.printMin > 0 ? String(parsed.printMin) : "";
+  }
 }
 
 function sleep(ms) {
@@ -1146,6 +1158,10 @@ async function syncPartArchives(part) {
           price: part.price,
           material: part.material,
           link: part.link,
+          weight: part.weight,
+          printMin: part.printMin,
+          // Фото-модель можно унести только ссылкой — data URL остаётся в детали.
+          ...(part.photo && /^https?:\/\//i.test(part.photo) ? { photo: part.photo } : {}),
         }),
       })
         .then((data) => {
@@ -1221,7 +1237,7 @@ async function addPart() {
     weight: clampWeight(els.fWeight ? els.fWeight.value : 0),
     printMin: clampPrintMin(els.fPrint ? els.fPrint.value : 0),
   };
-  // Фото-ссылка из «Из ссылки» уходит сразу вместе с деталью, без побитовой загрузки.
+  // Фото-ссылка из «По ссылке» уходит сразу вместе с деталью, без побитовой загрузки.
   if (photo && /^https?:\/\//i.test(photo)) payload.photo = photo;
 
   state.busy = true;
@@ -1286,7 +1302,7 @@ function resetAddForm() {
   state.pendingPhoto = "";
   els.preview.innerHTML = "";
   els.preview.hidden = true;
-  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority]) {
+  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fWeight, els.fPrint]) {
     if (field) field.dataset.auto = "1";
   }
 }
@@ -1325,101 +1341,6 @@ function loadImage(file) {
 }
 
 /* ── «Из ссылки»: название, фото, вес и время печати с сайта модели ── */
-
-let fetchingLink = false;
-
-function pickPhotoByUrl(target) {
-  const url = prompt("Вставьте ссылку на картинку (https://…)");
-  const clean = String(url || "").trim();
-  if (!clean) return;
-  if (!/^https?:\/\//i.test(clean)) {
-    toast("Нужна ссылка, начинающаяся с http", true);
-    return;
-  }
-  if (target === "edit") {
-    state.editPhoto = clean;
-    state.editKeepPhoto = false;
-    renderEditPhoto();
-  } else {
-    state.pendingPhoto = clean;
-    els.photoPreview.innerHTML = `<img src="${esc(clean)}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
-  }
-  toast("Фото добавлено по ссылке");
-}
-
-async function fetchFromLink(link, target) {
-  if (!link || !/^https?:\/\//i.test(link) && !/^[\w.-]+\.\w{2,}/.test(link)) {
-    toast("Вставьте ссылку на модель Maker World, Thingiverse или Printables", true);
-    return;
-  }
-  if (fetchingLink) return;
-  fetchingLink = true;
-  const button = target === "edit" ? els.eFetchBtn : els.fetchBtn;
-  if (button) { button.disabled = true; button.textContent = "Загружаю…"; }
-  setSync("saving");
-  try {
-    const data = await api("/fetch-model?url=" + encodeURIComponent(link), { timeout: 45000 });
-    applyModelInfo(data, target);
-    toast("Данные модели подставлены");
-  } catch (error) {
-    if (error.status === 401) showLogin();
-    else toast(error.message || "Не удалось получить данные по ссылке", true);
-  } finally {
-    fetchingLink = false;
-    setSync("ok");
-    if (button) { button.disabled = false; button.textContent = "Из ссылки"; }
-  }
-}
-
-function applyModelInfo(info, target) {
-  if (!info || typeof info !== "object") return;
-
-  if (info.photo) {
-    // Скачиваем картинку через прокси и превращаем в data URL,
-    // чтобы фото жило в базе как обычное фото детали.
-    const proxied = API_ORIGIN + "/api/image-proxy?url=" + encodeURIComponent(info.photo);
-    fetch(proxied)
-      .then((response) => {
-        if (!response.ok) throw new Error("proxy " + response.status);
-        return response.blob();
-      })
-      .then(async (blob) => {
-        const dataUrl = await compressImage(blob);
-        if (target === "edit") {
-          state.editPhoto = dataUrl;
-          state.editKeepPhoto = false;
-          renderEditPhoto();
-        } else {
-          state.pendingPhoto = dataUrl;
-          els.photoPreview.innerHTML = `<img src="${dataUrl}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
-        }
-      })
-      .catch(() => {
-        // Прокси не сработал — показываем картинку по прямой ссылке,
-        // сервер сохранит её как URL (он это умеет).
-        if (target === "edit") {
-          state.editPhoto = info.photo;
-          state.editKeepPhoto = false;
-          renderEditPhoto();
-        } else {
-          state.pendingPhoto = info.photo;
-          els.photoPreview.innerHTML = `<img src="${info.photo}" alt="Фото детали">`;
-        }
-      });
-  }
-
-  if (info.name) {
-    const nameField = target === "edit" ? els.eName : els.quickInput;
-    const current = nameField.value.trim();
-    // Не затираем то, что человек уже ввёл руками.
-    if (!current || current === info.name) nameField.value = info.name;
-  }
-
-  const weightField = target === "edit" ? els.eWeight : els.fWeight;
-  const printField = target === "edit" ? els.ePrint : els.fPrint;
-  if (weightField && clampWeight(info.weight) > 0) weightField.value = String(clampWeight(info.weight));
-  if (printField && clampPrintMin(info.printMin) > 0) printField.value = String(clampPrintMin(info.printMin));
-}
 
 async function pickPhoto(file, target) {
   if (!file) return;
@@ -1751,6 +1672,10 @@ async function bulkAction(action) {
     render();
     return;
   }
+  if (action === "order") {
+    openBulkOrder();
+    return;
+  }
 
   const ids = [...state.selected];
   if (!ids.length) return;
@@ -1789,6 +1714,87 @@ async function bulkAction(action) {
 }
 
 /* ── Вход ────────────────────────────────────────────────── */
+
+// Массовая сборка выбранных деталей в заказ (новый или существующий).
+function openBulkOrder() {
+  if (!els.bulkOrderModal) return;
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  els.bulkOrderCount.textContent = "Выбрано деталей: " + ids.length;
+  const active = state.orders.filter((order) => order.status === "active");
+  els.bulkOrderExisting.innerHTML = active.length
+    ? [`<option value="">— выберите заказ —</option>`]
+        .concat(active.map((order) => `<option value="${esc(order.id)}">${esc(order.title)}</option>`))
+        .join("")
+    : `<option value="">Активных заказов нет</option>`;
+  els.bulkOrderNew.value = "";
+  els.bulkOrderDue.value = "";
+  els.bulkOrderModal.hidden = false;
+  els.bulkOrderNew.focus();
+}
+
+function closeBulkOrder() {
+  if (els.bulkOrderModal) els.bulkOrderModal.hidden = true;
+}
+
+async function submitBulkOrder(event) {
+  event.preventDefault();
+  const ids = [...state.selected];
+  if (!ids.length) { closeBulkOrder(); return; }
+
+  const title = els.bulkOrderNew.value.trim();
+  let orderId = els.bulkOrderExisting.value;
+  const due = els.bulkOrderDue.value;
+
+  setSync("saving");
+  try {
+    if (title) {
+      const data = await api("/orders", {
+        method: "POST",
+        body: JSON.stringify({ title, dueDate: due }),
+      });
+      if (data && data.order) {
+        upsertOrder(data.order);
+        orderId = data.order.id;
+      }
+    } else if (orderId && due) {
+      await api("/orders/" + encodeURIComponent(orderId), {
+        method: "PATCH",
+        body: JSON.stringify({ dueDate: due }),
+      });
+    } else if (!orderId) {
+      toast("Введите название нового заказа или выберите существующий", true);
+      setSync("ok");
+      return;
+    }
+
+    await api("/bulk", {
+      method: "POST",
+      retries: 1,
+      timeout: 30000,
+      body: JSON.stringify({ ids, orderId }),
+    });
+
+    const now = new Date().toISOString();
+    for (const part of state.parts) {
+      if (!ids.includes(part.id)) continue;
+      part.orderId = orderId;
+      part.updatedAt = now;
+    }
+    state.selected.clear();
+    state.lastSync = new Date();
+    persistCache();
+    closeBulkOrder();
+    render();
+    setSync("ok");
+    toast("Собрано в заказ: " + (orderTitle(orderId) || "без названия"));
+    refresh({ quiet: true });
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
 
 function showLogin(force = false) {
   els.login.hidden = false;
@@ -2043,17 +2049,29 @@ function renderArchive() {
   if (!els.modelsList) return;
 
   els.modelsList.innerHTML = state.models.length
-    ? state.models.map((model) => `
-      <div class="archive-item" data-model-id="${esc(model.id)}">
+    ? state.models.map((model) => {
+      const specs = [];
+      if (clampWeight(model.weight) > 0) specs.push(fmtWeight(model.weight));
+      if (clampPrintMin(model.printMin) > 0) specs.push(fmtPrintMin(model.printMin));
+      const meta = [model.material, specs.join(" · ") || ""].filter(Boolean).join(" · ") || "без параметров";
+      const thumb = model.photo
+        ? `<img src="${esc(model.photo)}" alt="" loading="lazy" data-photo>`
+        : model.hasPhoto
+          ? `<button type="button" class="photo-load" data-load-model-photo title="Показать фото" aria-label="Показать фото"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg></button>`
+          : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M12 12v2"/></svg>`;
+      return `
+      <div class="archive-item model-item" data-model-id="${esc(model.id)}">
+        <div class="archive-thumb${model.photo || model.hasPhoto ? " has" : ""}">${thumb}</div>
         <div class="archive-item-main">
           <b>${esc(model.name)}</b>
-          <span>${esc(model.material || "без параметров")}</span>
+          <span>${esc(meta)}</span>
         </div>
-        <div class="archive-item-price">
-          <b>${esc(fmtMoney(model.price))}</b>
-          <span>за шт</span>
-        </div>
+        ${model.price > 0 ? `<div class="archive-item-price"><b>${esc(fmtMoney(model.price))}</b><span>за шт</span></div>` : ""}
         <div class="archive-item-actions">
+          <button type="button" class="icon-btn" data-model-use aria-label="Добавить «${esc(model.name)}» в работу" title="В работу">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+          </button>
+          ${model.link ? `<a class="icon-btn" href="${esc(model.link)}" target="_blank" rel="noopener noreferrer" aria-label="Открыть страницу модели" title="Открыть модель"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M19 13v6H5V5h6"/></svg></a>` : ""}
           <button type="button" class="icon-btn" data-model-edit aria-label="Изменить ${esc(model.name)}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>
           </button>
@@ -2061,8 +2079,31 @@ function renderArchive() {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg>
           </button>
         </div>
-      </div>`).join("")
-    : `<p class="archive-empty">В архиве пока нет моделей. Добавьте первую — и при диктовке подставится цена.</p>`;
+      </div>`;
+    }).join("")
+    : `<p class="archive-empty">Моделей пока нет. Продиктуйте первую — она появится в подсказках при добавлении работы.</p>`;
+
+  hydrateModelPhotos();
+}
+
+// Фото моделей хранятся в базе кусками — подтягиваем лениво, по мере показа.
+let modelPhotosLoading = false;
+
+async function hydrateModelPhotos() {
+  if (modelPhotosLoading) return;
+  const pending = state.models.filter((model) => model.hasPhoto && !model.photo);
+  if (!pending.length) return;
+  modelPhotosLoading = true;
+  try {
+    for (const model of pending) {
+      const photo = await loadModelPhoto(model.id);
+      if (photo) model.photo = photo;
+      else model.hasPhoto = false;
+    }
+  } finally {
+    modelPhotosLoading = false;
+  }
+  if (state.tab === "models") renderArchive();
 }
 
 function upsertOrder(order) {
@@ -2082,7 +2123,6 @@ function resetOrderForm() {
   if (!els.orderForm) return;
   els.orderForm.reset();
   els.oTitle.value = "";
-  els.oNote.value = "";
   if (els.oDue) els.oDue.value = "";
   els.oCancel.hidden = true;
   els.oSubmit.textContent = "Создать заказ";
@@ -2093,7 +2133,6 @@ function startEditOrder(id) {
   if (!order) return;
   state.editingOrderId = id;
   els.oTitle.value = order.title;
-  els.oNote.value = order.note || "";
   if (els.oDue) els.oDue.value = order.dueDate || "";
   els.oCancel.hidden = false;
   els.oSubmit.textContent = "Сохранить";
@@ -2107,7 +2146,6 @@ async function saveOrder(event) {
   const id = state.editingOrderId;
   const payload = {
     title,
-    note: els.oNote.value.trim(),
     dueDate: els.oDue ? els.oDue.value : "",
   };
 
@@ -2176,28 +2214,21 @@ async function removeOrder(id) {
   }
 }
 
-async function assignPartOrder(partId, orderId) {
-  const part = state.parts.find((item) => item.id === partId);
-  if (!part) return;
-  const previous = part.orderId || "";
-  if (previous === orderId) return;
-
-  part.orderId = orderId;
-  render();
+async function createQuickOrder(title) {
+  setSync("saving");
   try {
-    const data = await api("/parts/" + encodeURIComponent(partId), {
-      method: "PATCH",
-      retries: 1,
-      body: JSON.stringify({ orderId }),
-    });
-    replacePart(data.part);
-    state.lastSync = new Date();
-    persistCache();
-    render();
-    toast(orderId ? "Деталь добавлена в заказ" : "Деталь убрана из заказа");
+    const data = await api("/orders", { method: "POST", body: JSON.stringify({ title }) });
+    if (data && data.order) {
+      upsertOrder(data.order);
+      persistCache();
+      renderOrderOptions();
+      if (els.fOrder) els.fOrder.value = data.order.id;
+      render();
+      toast("Заказ создан: " + data.order.title);
+    }
+    setSync("ok");
   } catch (error) {
-    part.orderId = previous;
-    render();
+    setSync("ok");
     if (error.status === 401) showLogin();
     else toast(error.message, true);
   }
@@ -2286,13 +2317,24 @@ async function removePlastic(id) {
   }
 }
 
+function renderModelPhotoPreview() {
+  if (!els.mPhotoPreview) return;
+  els.mPhotoPreview.innerHTML = modelPhoto
+    ? `<img src="${esc(modelPhoto)}" alt="Фото модели"><button type="button" class="remove-photo ghost" data-remove-m-photo>Удалить</button>`
+    : "";
+}
+
 function resetModelForm() {
   state.editingModelId = null;
+  modelPhoto = "";
   if (!els.modelForm) return;
   els.modelForm.reset();
   els.mPrice.value = "";
   els.mMaterial.value = "";
   els.mLink.value = "";
+  if (els.mWeight) els.mWeight.value = "";
+  if (els.mPrint) els.mPrint.value = "";
+  renderModelPhotoPreview();
   els.modelCancel.hidden = true;
   els.modelSubmit.textContent = "Добавить в архив";
 }
@@ -2305,9 +2347,59 @@ function startEditModel(id) {
   els.mPrice.value = clampPrice(model.price) > 0 ? String(clampPrice(model.price)) : "";
   els.mMaterial.value = model.material || "";
   els.mLink.value = model.link || "";
+  if (els.mWeight) els.mWeight.value = clampWeight(model.weight) > 0 ? String(clampWeight(model.weight)) : "";
+  if (els.mPrint) els.mPrint.value = clampPrintMin(model.printMin) > 0 ? String(clampPrintMin(model.printMin)) : "";
+  modelPhoto = model.photo || "";
+  if (!modelPhoto && model.hasPhoto) {
+    loadModelPhoto(id).then((photo) => {
+      if (state.editingModelId === id && photo) { modelPhoto = photo; renderModelPhotoPreview(); }
+    });
+  }
+  renderModelPhotoPreview();
   els.modelCancel.hidden = false;
   els.modelSubmit.textContent = "Сохранить";
   els.mName.focus();
+}
+
+async function loadModelPhoto(id) {
+  try {
+    let offset = 0;
+    let total = null;
+    const pieces = [];
+    while (total === null || offset < total) {
+      const data = await api(
+        "/models/" + encodeURIComponent(id) + "/photo?offset=" + offset + "&length=" + PHOTO_CHUNK,
+        { timeout: 30000, retries: 2 }
+      );
+      if (data.chunk === undefined && typeof data.photo === "string") return data.photo;
+      const chunk = typeof data.chunk === "string" ? data.chunk : "";
+      if (!chunk) break;
+      pieces.push(chunk);
+      offset += chunk.length;
+      if (typeof data.total === "number") total = data.total;
+      if (data.done || !chunk) break;
+    }
+    return pieces.join("");
+  } catch {
+    return "";
+  }
+}
+
+async function uploadModelPhoto(modelId, dataUrl) {
+  if (/^https?:\/\//i.test(dataUrl)) return true;
+  const deadline = Date.now() + 90000;
+  for (let offset = 0; offset < dataUrl.length; offset += PHOTO_CHUNK) {
+    if (Date.now() > deadline) throw new Error("Фото не загрузилось вовремя");
+    const chunk = dataUrl.slice(offset, offset + PHOTO_CHUNK);
+    const final = offset + PHOTO_CHUNK >= dataUrl.length;
+    await api("/models/" + encodeURIComponent(modelId) + "/photo", {
+      method: "PATCH",
+      retries: 1,
+      timeout: 15000,
+      body: JSON.stringify({ offset, chunk, final }),
+    });
+  }
+  return true;
 }
 
 async function saveModel(event) {
@@ -2315,13 +2407,18 @@ async function saveModel(event) {
   const name = els.mName.value.trim();
   if (!name) { els.mName.focus(); return; }
 
+  const id = state.editingModelId;
   const payload = {
     name,
     price: clampPrice(els.mPrice.value),
     material: els.mMaterial.value.trim(),
     link: els.mLink.value.trim(),
+    weight: clampWeight(els.mWeight ? els.mWeight.value : 0),
+    printMin: clampPrintMin(els.mPrint ? els.mPrint.value : 0),
   };
-  const id = state.editingModelId;
+  // Фото-ссылка уходит вместе с моделью, data URL — после сохранения по кускам.
+  if (modelPhoto && /^https?:\/\//i.test(modelPhoto)) payload.photo = modelPhoto;
+
   setSync("saving");
   try {
     const data = await api(id ? "/models/" + encodeURIComponent(id) : "/models", {
@@ -2329,7 +2426,15 @@ async function saveModel(event) {
       body: JSON.stringify(payload),
     });
     if (data && data.model) {
-      upsertModel(data.model);
+      const model = data.model;
+      upsertModel(model);
+      if (modelPhoto && !/^https?:\/\//i.test(modelPhoto)) {
+        model.photo = modelPhoto;
+        model.hasPhoto = true;
+        uploadModelPhoto(model.id, modelPhoto)
+          .then(() => { persistCache(); renderArchive(); toast("Фото модели загружено"); })
+          .catch(() => toast("Фото модели не загрузилось", true));
+      }
       persistCache();
       renderArchive();
       renderDatalists();
@@ -2343,6 +2448,23 @@ async function saveModel(event) {
     if (error.status === 401) showLogin();
     else toast(error.message, true);
   }
+}
+
+// Кнопка «В работу» в карточке модели: заполняет форму на вкладке «Работа».
+function useModelInAddForm(model) {
+  els.quickInput.value = model.name;
+  if (els.fQty) els.fQty.value = 1;
+  if (els.fPrice) els.fPrice.value = clampPrice(model.price) > 0 ? String(clampPrice(model.price)) : "";
+  if (els.fMaterial) els.fMaterial.value = model.material || "";
+  if (els.fColor) els.fColor.value = "";
+  if (els.fPriority) els.fPriority.value = "normal";
+  if (els.fLink) els.fLink.value = model.link || "";
+  if (els.fWeight) els.fWeight.value = clampWeight(model.weight) > 0 ? String(clampWeight(model.weight)) : "";
+  if (els.fPrint) els.fPrint.value = clampPrintMin(model.printMin) > 0 ? String(clampPrintMin(model.printMin)) : "";
+  if (els.fOrder) els.fOrder.value = "";
+  switchTab("parts");
+  els.quickInput.focus();
+  toast("Модель «" + model.name + "» — заполните количество и добавьте");
 }
 
 async function removeArchiveItem(kind, id) {
@@ -2415,13 +2537,26 @@ function closeLightbox() {
 const MIC_PLACEHOLDER = "Например: «Шестерёнка 4 шт, PETG, чёрный, срочно»";
 
 function setMicUi(mode) {
-  els.micBtn.classList.toggle("is-listening", mode === "recording");
-  els.micBtn.classList.toggle("is-busy", mode === "working");
-  els.micBtn.setAttribute("aria-pressed", String(mode === "recording"));
-  els.micBtn.disabled = mode === "working";
-  if (mode === "recording") els.quickInput.placeholder = "Говорите… Нажмите микрофон, чтобы закончить";
-  else if (mode === "working") els.quickInput.placeholder = "Распознаю речь…";
-  else els.quickInput.placeholder = MIC_PLACEHOLDER;
+  const mic = dictationTarget === "part" ? els.micBtn : (dictationTarget === "model" ? els.mMic : els.plMic);
+  if (mic) {
+    mic.classList.toggle("is-listening", mode === "recording");
+    mic.classList.toggle("is-busy", mode === "working");
+    mic.setAttribute("aria-pressed", String(mode === "recording"));
+    mic.disabled = mode === "working";
+  }
+  if (dictationTarget === "part") {
+    if (mode === "recording") els.quickInput.placeholder = "Говорите… Нажмите микрофон, чтобы закончить";
+    else if (mode === "working") els.quickInput.placeholder = "Распознаю речь…";
+    else els.quickInput.placeholder = MIC_PLACEHOLDER;
+  } else if (dictationTarget === "model") {
+    els.mName.placeholder = mode === "recording" || mode === "working"
+      ? (mode === "recording" ? "Говорите…" : "Распознаю речь…")
+      : "Название модели";
+  } else {
+    els.plName.placeholder = mode === "recording" || mode === "working"
+      ? (mode === "recording" ? "Говорите…" : "Распознаю речь…")
+      : "Материал, например PETG";
+  }
 }
 
 function canRecordAudio() {
@@ -2558,6 +2693,19 @@ async function uploadAndTranscribe(base64, mime) {
   return String((data && data.text) || "").trim();
 }
 
+function dictationInput() {
+  if (dictationTarget === "model") return els.mName;
+  if (dictationTarget === "plastic") return els.plName;
+  return els.quickInput;
+}
+
+// Разобрать распознанный текст и разложить по полям активной формы.
+function applyDictatedText(text) {
+  if (dictationTarget === "model") return applyModelPhrase(text);
+  if (dictationTarget === "plastic") return applyPlasticPhrase(text);
+  syncParsedFields();
+}
+
 async function finishRecording() {
   const elapsed = Date.now() - recordStartedAt;
   const mime = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
@@ -2568,6 +2716,7 @@ async function finishRecording() {
   stopTracks();
   clearTimeout(recordTimer);
   recordTimer = null;
+  const input = dictationInput();
 
   if (recordCancelled) {
     setMicUi("idle");
@@ -2576,7 +2725,7 @@ async function finishRecording() {
   if (elapsed < 500 || !chunks.length) {
     setMicUi("idle");
     toast("Слишком короткая запись — попробуйте ещё раз", true);
-    els.quickInput.focus();
+    input.focus();
     return;
   }
 
@@ -2584,7 +2733,7 @@ async function finishRecording() {
   if (blob.size < 800) {
     setMicUi("idle");
     toast("Не расслышал — попробуйте ещё раз", true);
-    els.quickInput.focus();
+    input.focus();
     return;
   }
 
@@ -2594,8 +2743,8 @@ async function finishRecording() {
     const base64 = await blobToBase64(blob);
     const text = await uploadAndTranscribe(base64, mime);
     if (text) {
-      els.quickInput.value = text;
-      syncParsedFields();
+      input.value = text;
+      applyDictatedText(text);
       toast("Распознано: " + text);
       vibrate(12);
     } else {
@@ -2608,7 +2757,7 @@ async function finishRecording() {
   } finally {
     micBusy = false;
     setMicUi("idle");
-    els.quickInput.focus();
+    input.focus();
   }
 }
 
@@ -2620,6 +2769,7 @@ function startWebSpeech() {
     return;
   }
 
+  const input = dictationInput();
   try {
     recognition = new SpeechRecognition();
     recognition.lang = "ru-RU";
@@ -2639,8 +2789,8 @@ function startWebSpeech() {
         transcript += event.results[i][0].transcript;
       }
       if (transcript.trim()) {
-        els.quickInput.value = transcript.trim();
-        syncParsedFields();
+        input.value = transcript.trim();
+        applyDictatedText(transcript.trim());
       }
     };
 
@@ -2655,15 +2805,15 @@ function startWebSpeech() {
       const message = messages[event.error];
       if (message) toast(message, true);
       if (event.error === "network" || event.error === "service-not-allowed" || event.error === "not-allowed") {
-        els.quickInput.focus();
+        input.focus();
       }
     };
 
     recognition.onend = () => {
       listening = false;
       setMicUi("idle");
-      syncParsedFields();
-      els.quickInput.focus();
+      applyDictatedText(input.value);
+      input.focus();
     };
 
     recognition.start();
@@ -2686,6 +2836,203 @@ function toggleMic() {
     return;
   }
   startWebSpeech();
+}
+
+/* ── Диктовка моделей и пластиков ────────────────────────── */
+
+// «2 часа 15 минут», «90 мин», «1ч 30м» → минуты.
+function spokenDurationToMinutes(text) {
+  let minutes = 0;
+  const hours = text.match(/(\d{1,3})\s*(?:час(?:а|ов)?|ч\b|h\b)/i);
+  if (hours) minutes += parseInt(hours[1], 10) * 60;
+  const mins = text.match(/(\d{1,4})\s*(?:мин(?:ут(?:ы|у)?)?|m(?:in)?\b)/i);
+  if (mins) minutes += parseInt(mins[1], 10);
+  if (!minutes) {
+    const only = text.match(/^(\d{1,4})$/);
+    if (only) minutes = parseInt(only[1], 10);
+  }
+  return minutes;
+}
+
+function parseModelPhrase(text) {
+  let s = " " + String(text || "").replace(/\s+/g, " ").trim() + " ";
+  const result = {
+    name: "", price: 0, material: "", weight: 0, printMin: 0,
+    modelId: "", isFromArchive: false,
+  };
+
+  // Модель из архива: «…, напечатай луноход» — берём её карточку целиком.
+  const modelMatch = findArchiveMatch(s, state.models);
+  if (modelMatch) {
+    const model = modelMatch.item;
+    result.name = model.name;
+    result.modelId = model.id;
+    result.isFromArchive = true;
+    result.price = clampPrice(model.price);
+    result.material = model.material || "";
+    result.weight = clampWeight(model.weight);
+    result.printMin = clampPrintMin(model.printMin);
+    s = s.replace(modelMatch.match[0], " ");
+  }
+
+  const price = s.match(PRICE_RX);
+  if (price) {
+    result.price = clampPrice(price[1]);
+    s = s.replace(price[0], " ");
+  }
+
+  const grams = s.match(/(?<!\d)(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:г\b|гр\b|грамм\w*|g\b)/iu);
+  if (grams) {
+    result.weight = clampWeight(grams[1]);
+    s = s.replace(grams[0], " ");
+  } else {
+    const kg = s.match(/(?<!\d)(\d{1,2}(?:[.,]\d{1,3})?)\s*(?:кг|kg)\b/iu);
+    if (kg) {
+      result.weight = clampWeight(Number(kg[1].replace(",", ".")) * 1000);
+      s = s.replace(kg[0], " ");
+    }
+  }
+
+  const time = s.match(TIME_RX);
+  if (time) {
+    result.printMin = clampPrintMin(spokenDurationToMinutes(time[0]));
+    s = s.replace(time[0], " ");
+  }
+
+  for (const [label, rx] of MATERIALS) {
+    const match = s.match(rx);
+    if (match) { result.material = label; s = s.replace(match[0], " "); break; }
+  }
+
+  while (CMD_RX.test(s)) s = s.replace(CMD_RX, " ");
+  s = s
+    .replace(/[;,]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[\s,;.:\-–—]+|[\s,;.:\-–—]+$/g, "");
+  if (s && !result.name) result.name = titleCase(s);
+  return result;
+}
+
+function applyModelPhrase(text) {
+  const parsed = parseModelPhrase(text);
+  const input = dictationInput();
+  if (parsed.isFromArchive) {
+    els.mName.value = parsed.name;
+    if (parsed.price > 0) els.mPrice.value = String(parsed.price);
+    if (parsed.material) els.mMaterial.value = parsed.material;
+    if (parsed.weight > 0) els.mWeight.value = String(parsed.weight);
+    if (parsed.printMin > 0) els.mPrint.value = String(parsed.printMin);
+    const model = state.models.find((item) => item.id === parsed.modelId);
+    if (model) {
+      modelPhoto = model.photo || "";
+      if (!modelPhoto && model.hasPhoto) toast("Фото подгрузится в списке");
+      renderModelPhotoPreview();
+    }
+    toast("Модель из архива: " + parsed.name);
+    return;
+  }
+  if (!parsed.name) { toast("Не расслышал название модели", true); input.focus(); return; }
+  els.mName.value = parsed.name;
+  if (parsed.price > 0) els.mPrice.value = String(parsed.price);
+  if (parsed.material) els.mMaterial.value = parsed.material;
+  if (parsed.weight > 0) els.mWeight.value = String(parsed.weight);
+  if (parsed.printMin > 0) els.mPrint.value = String(parsed.printMin);
+  toast("Заполнено: " + parsed.name);
+}
+
+function parsePlasticPhrase(text) {
+  let s = " " + String(text || "").replace(/\s+/g, " ").trim() + " ";
+  const result = { name: "", color: "", price: 0, manufacturer: "", hex: "" };
+
+  // Существующий пластик: «тот же PETG золотой» — берём его карточку.
+  const plasticMatch = findArchiveMatch(s, state.plastics);
+  if (plasticMatch) {
+    const plastic = plasticMatch.item;
+    result.name = plastic.name;
+    result.color = plastic.color || "";
+    result.hex = plastic.hex || "";
+    result.price = clampPrice(plastic.price);
+    result.manufacturer = plastic.manufacturer || "";
+    s = s.replace(plasticMatch.match[0], " ");
+  }
+
+  for (const [label, rx] of MATERIALS) {
+    const match = s.match(rx);
+    if (match) { result.name = result.name || label; s = s.replace(match[0], " "); break; }
+  }
+
+  const colorMatch = findArchiveMatch(s, state.colors);
+  if (colorMatch) {
+    result.color = colorMatch.item.name;
+    if (!result.hex) {
+      const known = state.plastics.find((p) => p.name === result.name && p.color === result.color);
+      if (known) result.hex = known.hex || "";
+    }
+    s = s.replace(colorMatch.match[0], " ");
+  } else {
+    for (const [label, rx] of COLORS) {
+      const match = s.match(rx);
+      if (match) {
+        result.color = label;
+        const known = state.plastics.find((p) => p.name === result.name && p.color === label);
+        if (known) result.hex = known.hex || "";
+        s = s.replace(match[0], " ");
+        break;
+      }
+    }
+  }
+  if (!result.color) {
+    const colorMark = s.match(COLOR_MARK_RX);
+    if (colorMark) {
+      let phrase = colorMark[1].trim();
+      phrase = phrase.split(/[,.;]|\s+(?:и|с|со|для|под|на|в|из|материал|количество)\s+/iu)[0].trim();
+      if (phrase.length >= 3) {
+        result.color = titleCase(phrase);
+        s = s.replace(colorMark[0], " ");
+      }
+    }
+  }
+
+  const price = s.match(PRICE_RX);
+  if (price) {
+    result.price = clampPrice(price[1]);
+    s = s.replace(price[0], " ");
+  }
+
+  const maker = s.match(/(?:производител[ья]\s+|от\s+)([A-Za-zА-Яа-яЁё][\w\- ]{1,40})/iu);
+  if (maker) {
+    result.manufacturer = maker[1].trim().split(/\s+/).slice(0, 3).join(" ");
+    s = s.replace(maker[0], " ");
+  }
+
+  s = s
+    .replace(/[;,]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[\s,;.:\-–—]+|[\s,;.:\-–—]+$/g, "");
+  if (s && !result.name) {
+    // Нераспознанный материал: первое слово фразы.
+    result.name = titleCase(s.split(/\s+/).slice(0, 2).join(" "));
+    s = "";
+  }
+  if (s && !result.manufacturer) result.manufacturer = s;
+  return result;
+}
+
+function applyPlasticPhrase(text) {
+  const parsed = parsePlasticPhrase(text);
+  if (!parsed.name && !parsed.color && !parsed.price) {
+    toast("Не расслышал пластик — скажите материал и цвет", true);
+    dictationInput().focus();
+    return;
+  }
+  if (parsed.name) els.plName.value = parsed.name;
+  if (parsed.color) els.plColor.value = parsed.color;
+  if (parsed.hex) els.plHex.value = parsed.hex;
+  if (parsed.price > 0) els.plPrice.value = String(parsed.price);
+  if (parsed.manufacturer) els.plManufacturer.value = parsed.manufacturer;
+  toast(parsed.name || parsed.color ? "Заполнено: " + [parsed.name, parsed.color].filter(Boolean).join(" · ") : "Заполнено");
 }
 
 /* ── Меню и установка ────────────────────────────────────── */
@@ -2740,7 +3087,7 @@ function bind() {
   els.quickInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); addPart(); }
   });
-  els.micBtn.addEventListener("click", toggleMic);
+  if (els.micBtn) els.micBtn.addEventListener("click", () => { dictationTarget = "part"; toggleMic(); });
   els.addBtn.addEventListener("click", addPart);
 
   els.detailsToggle.addEventListener("click", () => {
@@ -2749,7 +3096,7 @@ function bind() {
     els.detailsToggle.setAttribute("aria-expanded", String(open));
   });
 
-  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority]) {
+  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fWeight, els.fPrint]) {
     if (!field) continue;
     const markDirty = () => { field.dataset.auto = "0"; };
     field.addEventListener("input", markDirty);
@@ -2885,15 +3232,15 @@ function bind() {
       if (part) openEdit(part.dataset.orderPart);
     });
   }
-  if (els.ordersUnassigned) {
-    els.ordersUnassigned.addEventListener("change", (event) => {
-      if (!event.target.classList.contains("assign-order")) return;
-      const row = event.target.closest("[data-part-id]");
-      if (row) assignPartOrder(row.dataset.partId, event.target.value);
+
+  if (els.fOrder) {
+    els.fOrder.addEventListener("change", () => {
+      if (els.fOrder.value !== "__new__") return;
+      const title = prompt("Название нового заказа:");
+      if (!title || !title.trim()) { els.fOrder.value = ""; return; }
+      createQuickOrder(title.trim());
     });
   }
-
-  if (els.plasticForm) els.plasticForm.addEventListener("submit", savePlastic);
   if (els.plCancel) els.plCancel.addEventListener("click", resetPlasticForm);
   if (els.plasticsList) {
     els.plasticsList.addEventListener("click", (event) => {
@@ -2961,15 +3308,89 @@ function bind() {
       if (modelDelete) {
         const row = modelDelete.closest("[data-model-id]");
         if (row) removeArchiveItem("model", row.dataset.modelId);
+        return;
+      }
+      // «В работу»: название, цена, вес и время печати — в форму на вкладке «Работа».
+      const use = event.target.closest("[data-model-use]");
+      if (use) {
+        const row = use.closest("[data-model-id]");
+        const model = row && state.models.find((item) => item.id === row.dataset.modelId);
+        if (model) useModelInAddForm(model);
+        return;
+      }
+      // Ленивая подгрузка фото прямо в карточке.
+      const loadBtn = event.target.closest("[data-load-model-photo]");
+      if (loadBtn) {
+        const row = loadBtn.closest("[data-model-id]");
+        const model = row && state.models.find((item) => item.id === row.dataset.modelId);
+        if (!model) return;
+        loadBtn.disabled = true;
+        loadModelPhoto(model.id).then((photo) => {
+          if (photo) {
+            model.photo = photo;
+            model.hasPhoto = true;
+            persistCache();
+            renderArchive();
+          } else {
+            loadBtn.disabled = false;
+            toast("Фото не найдено", true);
+          }
+        });
       }
     });
   }
   els.modelForm.addEventListener("submit", saveModel);
   els.modelCancel.addEventListener("click", resetModelForm);
+  if (els.mPhotoBtn) els.mPhotoBtn.addEventListener("click", () => els.mPhotoInput.click());
+  if (els.mPhotoInput) {
+    els.mPhotoInput.addEventListener("change", async (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      if (!file.type.startsWith("image/")) { toast("Выберите изображение", true); return; }
+      try {
+        modelPhoto = await compressImage(file);
+        renderModelPhotoPreview();
+      } catch (error) {
+        toast(error.message, true);
+      }
+      event.target.value = "";
+    });
+  }
+  if (els.mPhotoUrlBtn) {
+    els.mPhotoUrlBtn.addEventListener("click", () => {
+      const url = prompt("Вставьте ссылку на картинку (https://…)");
+      const clean = String(url || "").trim();
+      if (!clean) return;
+      if (!/^https?:\/\//i.test(clean)) { toast("Нужна ссылка, начинающаяся с http", true); return; }
+      modelPhoto = clean;
+      renderModelPhotoPreview();
+      toast("Фото добавлено по ссылке");
+    });
+  }
+  if (els.mPhotoPreview) {
+    els.mPhotoPreview.addEventListener("click", (event) => {
+      if (event.target.closest("[data-remove-m-photo]")) {
+        modelPhoto = "";
+        renderModelPhotoPreview();
+      }
+    });
+  }
 
-  if (els.fetchBtn) els.fetchBtn.addEventListener("click", () => fetchFromLink(els.fLink.value.trim(), "add"));
-  if (els.eFetchBtn) els.eFetchBtn.addEventListener("click", () => fetchFromLink(els.eLink.value.trim(), "edit"));
+  // Диктовка на вкладках «Модели» и «Пластики».
+  if (els.mMic) els.mMic.addEventListener("click", () => { dictationTarget = "model"; toggleMic(); });
+  if (els.plMic) els.plMic.addEventListener("click", () => { dictationTarget = "plastic"; toggleMic(); });
 
+  // Модалка массового «В заказ».
+  if (els.bulkOrderClose) els.bulkOrderClose.addEventListener("click", closeBulkOrder);
+  if (els.bulkOrderForm) els.bulkOrderForm.addEventListener("submit", submitBulkOrder);
+  if (els.bulkOrderModal) {
+    els.bulkOrderModal.addEventListener("click", (event) => {
+      if (event.target === els.bulkOrderModal) closeBulkOrder();
+    });
+  }
+
+  // Фото по ссылке — обычная и для моделей.
+  if (els.photoUrlBtn) els.photoUrlBtn.addEventListener("click", () => pickPhotoByUrl("add"));
   els.lightbox.addEventListener("click", closeLightbox);
   els.lightboxClose.addEventListener("click", closeLightbox);
 
@@ -2983,6 +3404,7 @@ function bind() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       if (!els.lightbox.hidden) { closeLightbox(); return; }
+      if (els.bulkOrderModal && !els.bulkOrderModal.hidden) { closeBulkOrder(); return; }
       if (!els.modal.hidden) { closeModal(); return; }
       if (!els.menuPop.hidden) { toggleMenu(false); return; }
       if (!els.login.hidden && state.key) { hideLogin(); return; }
@@ -3040,7 +3462,6 @@ function init() {
     fPriority: $("#f-priority"),
     fOrder: $("#f-order"),
     fLink: $("#f-link"),
-    fetchBtn: $("#fetch-btn"),
     fWeight: $("#f-weight"),
     fPrint: $("#f-print"),
     fNote: $("#f-note"),
@@ -3083,25 +3504,29 @@ function init() {
     eStatus: $("#e-status"),
     eOrder: $("#e-order"),
     eLink: $("#e-link"),
-    eFetchBtn: $("#e-fetch-btn"),
     eWeight: $("#e-weight"),
     ePrint: $("#e-print"),
     eNote: $("#e-note"),
     eMeta: $("#e-meta"),
     cancelBtn: $("#cancel-btn"),
     deleteBtn: $("#delete-btn"),
-    tabBadgeOrders: $("#tab-badge-orders"),
     tabBadgeModels: $("#tab-badge-models"),
     tabBadgePlastics: $("#tab-badge-plastics"),
     orderForm: $("#order-form"),
     oTitle: $("#o-title"),
-    oNote: $("#o-note"),
     oDue: $("#o-due"),
     oCancel: $("#o-cancel"),
     oSubmit: $("#o-submit"),
+    ordersPanel: $(".orders-panel"),
     ordersActive: $("#orders-active"),
     ordersDone: $("#orders-done"),
-    ordersUnassigned: $("#orders-unassigned"),
+    bulkOrderModal: $("#bulk-order-modal"),
+    bulkOrderClose: $("#bulk-order-close"),
+    bulkOrderCount: $("#bulk-order-count"),
+    bulkOrderForm: $("#bulk-order-form"),
+    bulkOrderNew: $("#bulk-order-new"),
+    bulkOrderExisting: $("#bulk-order-existing"),
+    bulkOrderDue: $("#bulk-order-due"),
     plasticForm: $("#plastic-form"),
     plName: $("#pl-name"),
     plColor: $("#pl-color"),
@@ -3120,6 +3545,14 @@ function init() {
     mPrice: $("#m-price"),
     mMaterial: $("#m-material"),
     mLink: $("#m-link"),
+    mWeight: $("#m-weight"),
+    mPrint: $("#m-print"),
+    mPhotoBtn: $("#m-photo-btn"),
+    mPhotoUrlBtn: $("#m-photo-url-btn"),
+    mPhotoInput: $("#m-photo"),
+    mPhotoPreview: $("#m-photo-preview"),
+    mMic: $("#m-mic"),
+    plMic: $("#pl-mic"),
     modelsList: $("#models-list"),
     login: $("#login"),
     loginForm: $("#login-form"),

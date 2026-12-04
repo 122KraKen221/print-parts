@@ -1,12 +1,12 @@
 /* Офлайн-оболочка: интерфейс открывается мгновенно, данные — из локального кэша. */
-const CACHE = "print-parts-v15";
+const CACHE = "print-parts-v17";
 const BASE = self.registration.scope;
 
 const SHELL = [
   "",
   "index.html",
-  "styles.css?v=15",
-  "app.js?v=15",
+  "styles.css?v=17",
+  "app.js?v=17",
   "manifest.webmanifest",
   "icon.svg",
   "icon-192.png",

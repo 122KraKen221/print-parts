@@ -70,7 +70,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=15">
+  <link rel="stylesheet" href="styles.css?v=17">
 </head>
 <body>
   <div class="app">
@@ -113,16 +113,13 @@
         <hr>
         <button type="button" data-menu="change-key">Сменить ключ на этом устройстве</button>
         <button type="button" data-menu="logout">Выйти</button>
-        <p class="menu-hint">Версия 1.4 · модель → пластик, заказ при добавлении, сроки</p>
+        <p class="menu-hint">Версия 1.7 · работа и заказы на одной вкладке, модели с фото и весом</p>
       </div>
     </header>
 
     <main class="wrap">
       <nav class="tabs" id="tabs" role="tablist" aria-label="Разделы">
-        <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="parts">Детали</button>
-        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="orders">
-          Заказы <span class="tab-badge" id="tab-badge-orders" hidden></span>
-        </button>
+        <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="parts">Работа</button>
         <button class="tab" type="button" role="tab" aria-selected="false" data-tab="models">
           Модели <span class="tab-badge" id="tab-badge-models" hidden></span>
         </button>
@@ -134,7 +131,7 @@
       <section class="tab-panel" id="panel-parts" data-panel="parts">
         <section class="add-card" aria-labelledby="add-title">
           <div class="add-head">
-            <h2 id="add-title">Добавить деталь</h2>
+            <h2 id="add-title">Добавить работу</h2>
             <span class="hint">Продиктуйте или напишите</span>
           </div>
           <div class="quick-row">
@@ -155,7 +152,7 @@
           <div class="add-actions">
             <button class="ghost" id="details-toggle" type="button" aria-expanded="false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
-              Материал, фото, ссылка
+              Материал, фото, вес
             </button>
             <button class="primary" id="add-btn" type="button">
               Добавить
@@ -199,10 +196,7 @@
               </label>
               <div class="field wide">
                 <span>Ссылка на модель</span>
-                <div class="link-fetch">
-                  <input id="f-link" type="text" inputmode="url" placeholder="makerworld.com / thingiverse.com / printables.com">
-                  <button class="ghost" id="fetch-btn" type="button">Из ссылки</button>
-                </div>
+                <input id="f-link" type="text" inputmode="url" placeholder="https://…">
               </div>
               <label class="field wide">
                 <span>Заметка</span>
@@ -289,20 +283,15 @@
           <div id="parts" class="parts"></div>
         </section>
 
-        <p class="foot-note">Данные хранятся в вашем облаке Cloudflare. Открывайте эту же ссылку на телефоне и компьютере — список общий.</p>
-      </section>
-
-      <section class="tab-panel" id="panel-orders" data-panel="orders" hidden>
-        <section class="panel-card" aria-labelledby="orders-title">
+        <section class="panel-card orders-panel" aria-labelledby="orders-inline-title">
           <div class="panel-head">
             <div>
-              <h2 id="orders-title">Заказы</h2>
-              <span class="hint">Объединяйте детали в заказы и следите за готовностью.</span>
+              <h2 id="orders-inline-title">Заказы</h2>
+              <span class="hint">Создайте заказ и соберите в него детали из списка выше.</span>
             </div>
           </div>
           <form id="order-form" class="inline-form">
             <input id="o-title" type="text" maxlength="200" placeholder="Название заказа" required>
-            <input id="o-note" type="text" maxlength="2000" placeholder="Заметка (необязательно)">
             <label class="due-field">
               <span>Срок сдачи</span>
               <input id="o-due" type="date">
@@ -313,35 +302,21 @@
             </div>
           </form>
           <div id="orders-active" class="orders-list"></div>
+          <details class="orders-archive-details">
+            <summary>Архив заказов</summary>
+            <div id="orders-done" class="orders-list"></div>
+          </details>
         </section>
 
-        <section class="panel-card" aria-labelledby="unassigned-title">
-          <div class="panel-head">
-            <div>
-              <h2 id="unassigned-title">Без заказа</h2>
-              <span class="hint">Выберите заказ, чтобы сгруппировать детали.</span>
-            </div>
-          </div>
-          <div id="orders-unassigned" class="unassigned-list"></div>
-        </section>
-
-        <section class="panel-card" aria-labelledby="orders-archive-title">
-          <div class="panel-head">
-            <div>
-              <h2 id="orders-archive-title">Архив заказов</h2>
-              <span class="hint">Завершённые заказы можно вернуть в работу.</span>
-            </div>
-          </div>
-          <div id="orders-done" class="orders-list"></div>
-        </section>
+        <p class="foot-note">Данные хранятся в вашем облаке Cloudflare. Открывайте эту же ссылку на телефоне и компьютере — список общий.</p>
       </section>
 
       <section class="tab-panel" id="panel-models" data-panel="models" hidden>
         <section class="panel-card" aria-labelledby="models-title">
           <div class="panel-head">
             <div>
-              <h2 id="models-title">Модели и цены</h2>
-              <span class="hint">Название, материал и цена подставятся при диктовке. Цвет теперь хранится в пластике.</span>
+              <h2 id="models-title">Модели</h2>
+              <span class="hint">Фото, цена, вес и время печати. При диктовке модели подставятся в работу.</span>
             </div>
           </div>
           <form id="model-form" class="archive-form">
@@ -351,13 +326,35 @@
               <input id="m-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Цена за шт">
             </label>
             <input id="m-material" list="materials-list" placeholder="Материал">
+            <label class="field"><span>Вес, г</span>
+              <input id="m-weight" type="number" inputmode="decimal" min="0" step="0.1" placeholder="0">
+            </label>
+            <label class="field"><span>Печать, мин</span>
+              <input id="m-print" type="number" inputmode="numeric" min="0" step="1" placeholder="0">
+            </label>
             <input id="m-link" class="wide" type="text" inputmode="url" placeholder="Ссылка на модель (необязательно)">
+            <div class="photo-pick wide">
+              <button class="ghost" id="m-photo-btn" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.2"/></svg>
+                Фото
+              </button>
+              <button class="ghost" id="m-photo-url-btn" type="button">По ссылке</button>
+              <input id="m-photo" type="file" accept="image/*" hidden>
+              <div id="m-photo-preview" class="photo-preview"></div>
+            </div>
             <div class="archive-form-actions">
+              <button class="ghost mic-mini" id="m-mic" type="button" aria-label="Продиктовать модель" title="Продиктовать">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/><path d="M9 21h6"/>
+                </svg>
+                Диктовать
+              </button>
+              <span class="spacer"></span>
               <button class="ghost" id="model-cancel" type="button" hidden>Отмена</button>
               <button class="primary" id="model-submit" type="submit">Добавить в архив</button>
             </div>
           </form>
-          <p class="archive-hint">При диктовке название, материал и цена подставятся из модели. Сумма = цена × количество. Цвет берётся из пластика или из фразы.</p>
+          <p class="archive-hint">Продиктуйте: «Луноход 350 рублей PETG» — название, цена и материал подставятся. Затем в работе назовите модель — всё подставится из этой карточки.</p>
           <div id="models-list" class="archive-list"></div>
         </section>
       </section>
@@ -382,10 +379,18 @@
             <input id="pl-link" class="wide" type="text" inputmode="url" placeholder="Ссылка на пластик (необязательно)">
             <input id="pl-note" class="wide" type="text" maxlength="1000" placeholder="Заметка (необязательно)">
             <div class="archive-form-actions">
+              <button class="ghost mic-mini" id="pl-mic" type="button" aria-label="Продиктовать пластик" title="Продиктовать">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/><path d="M9 21h6"/>
+                </svg>
+                Диктовать
+              </button>
+              <span class="spacer"></span>
               <button class="ghost" id="pl-cancel" type="button" hidden>Отмена</button>
               <button class="primary" id="pl-submit" type="submit">Добавить пластик</button>
             </div>
           </form>
+          <p class="archive-hint">Продиктуйте: «PETG золотой 1200 рублей Sunlu» — материал, цвет и цена подставятся.</p>
           <div id="plastics-list" class="archive-list"></div>
         </section>
       </section>
@@ -417,7 +422,7 @@
   <div class="modal-overlay" id="modal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-head">
-        <h2 id="modal-title">Деталь</h2>
+        <h2 id="modal-title">Работа</h2>
         <button class="icon-btn" id="modal-close" type="button" aria-label="Закрыть">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg>
         </button>
@@ -488,10 +493,7 @@
           <div class="field meta-line" id="e-meta"></div>
           <div class="field wide">
             <span>Ссылка на модель</span>
-            <div class="link-fetch">
-              <input id="e-link" type="text" inputmode="url" placeholder="https://…">
-              <button class="ghost" id="e-fetch-btn" type="button">Из ссылки</button>
-            </div>
+            <input id="e-link" type="text" inputmode="url" placeholder="https://…">
           </div>
           <label class="field wide">
             <span>Заметка</span>
@@ -516,8 +518,37 @@
     <span id="bulk-count">Выбрано 0</span>
     <button type="button" data-bulk="done">Напечатано</button>
     <button type="button" data-bulk="queued">В очередь</button>
+    <button type="button" class="bulk-order" data-bulk="order">В заказ…</button>
     <button type="button" data-bulk="delete">Удалить</button>
     <button type="button" class="bulk-close" data-bulk="clear" aria-label="Снять выделение">✕</button>
+  </div>
+
+  <!-- Выбор заказа для массового «В заказ» -->
+  <div class="modal-overlay" id="bulk-order-modal" hidden>
+    <div class="modal-card bulk-order-card" role="dialog" aria-modal="true" aria-labelledby="bulk-order-title">
+      <div class="modal-head">
+        <h2 id="bulk-order-title">В заказ</h2>
+        <button class="icon-btn" id="bulk-order-close" type="button" aria-label="Закрыть">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <p class="bulk-order-hint" id="bulk-order-count">Выбрано 0</p>
+      <form id="bulk-order-form">
+        <input id="bulk-order-new" type="text" maxlength="200" placeholder="Новый заказ — введите название">
+        <div class="bulk-order-row">
+          <span>или</span>
+          <select id="bulk-order-existing" aria-label="Существующий заказ"></select>
+        </div>
+        <label class="due-field">
+          <span>Срок сдачи</span>
+          <input id="bulk-order-due" type="date">
+        </label>
+        <div class="modal-actions">
+          <span class="spacer"></span>
+          <button class="primary" type="submit">Собрать в заказ</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- Просмотр фото -->
@@ -545,7 +576,7 @@
   </datalist>
   <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=15" defer></script>
+  <script src="app.js?v=17" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {
