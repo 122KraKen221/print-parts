@@ -70,7 +70,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=17">
+  <link rel="stylesheet" href="styles.css?v=18">
 </head>
 <body>
   <div class="app">
@@ -113,7 +113,7 @@
         <hr>
         <button type="button" data-menu="change-key">Сменить ключ на этом устройстве</button>
         <button type="button" data-menu="logout">Выйти</button>
-        <p class="menu-hint">Версия 1.7 · работа и заказы на одной вкладке, модели с фото и весом</p>
+        <p class="menu-hint">Версия 1.8 · модели — галерея с поиском, без материала</p>
       </div>
     </header>
 
@@ -325,14 +325,13 @@
               <span>₽</span>
               <input id="m-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Цена за шт">
             </label>
-            <input id="m-material" list="materials-list" placeholder="Материал">
             <label class="field"><span>Вес, г</span>
               <input id="m-weight" type="number" inputmode="decimal" min="0" step="0.1" placeholder="0">
             </label>
             <label class="field"><span>Печать, мин</span>
               <input id="m-print" type="number" inputmode="numeric" min="0" step="1" placeholder="0">
             </label>
-            <input id="m-link" class="wide" type="text" inputmode="url" placeholder="Ссылка на модель (необязательно)">
+            <input id="m-link" type="text" inputmode="url" placeholder="Ссылка на модель (необязательно)">
             <div class="photo-pick wide">
               <button class="ghost" id="m-photo-btn" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.2"/></svg>
@@ -354,8 +353,12 @@
               <button class="primary" id="model-submit" type="submit">Добавить в архив</button>
             </div>
           </form>
-          <p class="archive-hint">Продиктуйте: «Луноход 350 рублей PETG» — название, цена и материал подставятся. Затем в работе назовите модель — всё подставится из этой карточки.</p>
-          <div id="models-list" class="archive-list"></div>
+          <p class="archive-hint">Продиктуйте: «Луноход 350 рублей» — название, цена, вес и время подставятся. Затем в работе назовите модель — цена, вес и время приедут из карточки. Материал выберете из своих пластиков.</p>
+          <div class="models-toolbar">
+            <input id="models-search" type="search" placeholder="Поиск по моделям">
+          </div>
+          <div id="models-list" class="models-grid"></div>
+          <div class="pager" id="models-pager" hidden></div>
         </section>
       </section>
 
@@ -576,7 +579,7 @@
   </datalist>
   <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=17" defer></script>
+  <script src="app.js?v=18" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {

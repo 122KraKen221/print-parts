@@ -42,6 +42,8 @@ const state = {
   filter: "all",
   orderFilter: "all",
   search: "",
+  modelsSearch: "",
+  modelsPage: 1,
   sort: "priority",
   selected: new Set(),
   editingId: null,
@@ -628,7 +630,6 @@ function parsePhrase(text) {
     result.name = model.name;
     result.modelId = model.id;
     result.modelName = model.name;
-    result.material = model.material || "";
     result.link = model.link || "";
     result.price = clampPrice(model.price);
     result.weight = clampWeight(model.weight);
@@ -1156,7 +1157,6 @@ async function syncPartArchives(part) {
         body: JSON.stringify({
           name: part.name,
           price: part.price,
-          material: part.material,
           link: part.link,
           weight: part.weight,
           printMin: part.printMin,
@@ -2045,29 +2045,59 @@ function renderDatalists() {
   list.innerHTML = names.map((name) => `<option value="${esc(name)}"></option>`).join("");
 }
 
+/* ── Галерея моделей: поиск, страницы, крупные фото ──────── */
+
+const MODELS_PAGE_SIZE = 12;
+
+function modelsVisible() {
+  const query = normalizeKey(state.modelsSearch);
+  const list = query
+    ? state.models.filter((model) => normalizeKey(model.name).includes(query))
+    : state.models.slice();
+  return list;
+}
+
+function renderModelsPager(totalPages) {
+  const box = els.modelsPager;
+  if (!box) return;
+  if (totalPages <= 1) { box.hidden = true; box.innerHTML = ""; return; }
+  const btn = (label, page, opts = {}) =>
+    `<button type="button" class="pager-btn${opts.active ? " active" : ""}"${opts.disabled ? " disabled" : ""} data-page="${page}" aria-label="Страница ${page}">${label}</button>`;
+  const pages = [];
+  for (let p = 1; p <= totalPages; p += 1) pages.push(btn(p, p, { active: p === state.modelsPage }));
+  box.innerHTML = [btn("‹", state.modelsPage - 1, { disabled: state.modelsPage <= 1 })]
+    .concat(pages).concat([btn("›", state.modelsPage + 1, { disabled: state.modelsPage >= totalPages })]).join("");
+  box.hidden = false;
+}
+
 function renderArchive() {
   if (!els.modelsList) return;
+  const all = modelsVisible();
+  const totalPages = Math.max(1, Math.ceil(all.length / MODELS_PAGE_SIZE));
+  const page = Math.min(state.modelsPage, totalPages);
+  if (page !== state.modelsPage) state.modelsPage = page;
+  const visible = all.slice((page - 1) * MODELS_PAGE_SIZE, page * MODELS_PAGE_SIZE);
 
-  els.modelsList.innerHTML = state.models.length
-    ? state.models.map((model) => {
+  els.modelsList.innerHTML = visible.length
+    ? visible.map((model) => {
       const specs = [];
       if (clampWeight(model.weight) > 0) specs.push(fmtWeight(model.weight));
       if (clampPrintMin(model.printMin) > 0) specs.push(fmtPrintMin(model.printMin));
-      const meta = [model.material, specs.join(" · ") || ""].filter(Boolean).join(" · ") || "без параметров";
+      const meta = specs.join(" · ");
       const thumb = model.photo
         ? `<img src="${esc(model.photo)}" alt="" loading="lazy" data-photo>`
         : model.hasPhoto
           ? `<button type="button" class="photo-load" data-load-model-photo title="Показать фото" aria-label="Показать фото"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg></button>`
           : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M12 12v2"/></svg>`;
       return `
-      <div class="archive-item model-item" data-model-id="${esc(model.id)}">
-        <div class="archive-thumb${model.photo || model.hasPhoto ? " has" : ""}">${thumb}</div>
-        <div class="archive-item-main">
-          <b>${esc(model.name)}</b>
-          <span>${esc(meta)}</span>
+      <div class="model-card" data-model-id="${esc(model.id)}">
+        <div class="model-card-photo${model.photo || model.hasPhoto ? " has" : ""}">${thumb}</div>
+        <div class="model-card-body">
+          <b title="${esc(model.name)}">${esc(model.name)}</b>
+          <span class="model-card-meta">${esc(meta || "без параметров")}</span>
+          ${model.price > 0 ? `<span class="model-card-price">${esc(fmtMoney(model.price))} <i>за шт</i></span>` : `<span class="model-card-price empty"></span>`}
         </div>
-        ${model.price > 0 ? `<div class="archive-item-price"><b>${esc(fmtMoney(model.price))}</b><span>за шт</span></div>` : ""}
-        <div class="archive-item-actions">
+        <div class="model-card-actions">
           <button type="button" class="icon-btn" data-model-use aria-label="Добавить «${esc(model.name)}» в работу" title="В работу">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
           </button>
@@ -2081,17 +2111,19 @@ function renderArchive() {
         </div>
       </div>`;
     }).join("")
-    : `<p class="archive-empty">Моделей пока нет. Продиктуйте первую — она появится в подсказках при добавлении работы.</p>`;
+    : `<p class="archive-empty">${state.models.length ? "Ничего не найдено." : "Моделей пока нет. Продиктуйте первую — она появится в подсказках при добавлении работы."}</p>`;
 
-  hydrateModelPhotos();
+  renderModelsPager(totalPages);
+  hydrateModelPhotos(visible);
 }
 
 // Фото моделей хранятся в базе кусками — подтягиваем лениво, по мере показа.
 let modelPhotosLoading = false;
 
-async function hydrateModelPhotos() {
+async function hydrateModelPhotos(scope) {
   if (modelPhotosLoading) return;
-  const pending = state.models.filter((model) => model.hasPhoto && !model.photo);
+  const pool = Array.isArray(scope) ? scope : state.models;
+  const pending = pool.filter((model) => model.hasPhoto && !model.photo);
   if (!pending.length) return;
   modelPhotosLoading = true;
   try {
@@ -2330,7 +2362,6 @@ function resetModelForm() {
   if (!els.modelForm) return;
   els.modelForm.reset();
   els.mPrice.value = "";
-  els.mMaterial.value = "";
   els.mLink.value = "";
   if (els.mWeight) els.mWeight.value = "";
   if (els.mPrint) els.mPrint.value = "";
@@ -2345,7 +2376,6 @@ function startEditModel(id) {
   state.editingModelId = id;
   els.mName.value = model.name;
   els.mPrice.value = clampPrice(model.price) > 0 ? String(clampPrice(model.price)) : "";
-  els.mMaterial.value = model.material || "";
   els.mLink.value = model.link || "";
   if (els.mWeight) els.mWeight.value = clampWeight(model.weight) > 0 ? String(clampWeight(model.weight)) : "";
   if (els.mPrint) els.mPrint.value = clampPrintMin(model.printMin) > 0 ? String(clampPrintMin(model.printMin)) : "";
@@ -2411,7 +2441,6 @@ async function saveModel(event) {
   const payload = {
     name,
     price: clampPrice(els.mPrice.value),
-    material: els.mMaterial.value.trim(),
     link: els.mLink.value.trim(),
     weight: clampWeight(els.mWeight ? els.mWeight.value : 0),
     printMin: clampPrintMin(els.mPrint ? els.mPrint.value : 0),
@@ -2455,7 +2484,6 @@ function useModelInAddForm(model) {
   els.quickInput.value = model.name;
   if (els.fQty) els.fQty.value = 1;
   if (els.fPrice) els.fPrice.value = clampPrice(model.price) > 0 ? String(clampPrice(model.price)) : "";
-  if (els.fMaterial) els.fMaterial.value = model.material || "";
   if (els.fColor) els.fColor.value = "";
   if (els.fPriority) els.fPriority.value = "normal";
   if (els.fLink) els.fLink.value = model.link || "";
@@ -2857,7 +2885,7 @@ function spokenDurationToMinutes(text) {
 function parseModelPhrase(text) {
   let s = " " + String(text || "").replace(/\s+/g, " ").trim() + " ";
   const result = {
-    name: "", price: 0, material: "", weight: 0, printMin: 0,
+    name: "", price: 0, weight: 0, printMin: 0,
     modelId: "", isFromArchive: false,
   };
 
@@ -2869,7 +2897,6 @@ function parseModelPhrase(text) {
     result.modelId = model.id;
     result.isFromArchive = true;
     result.price = clampPrice(model.price);
-    result.material = model.material || "";
     result.weight = clampWeight(model.weight);
     result.printMin = clampPrintMin(model.printMin);
     s = s.replace(modelMatch.match[0], " ");
@@ -2899,11 +2926,6 @@ function parseModelPhrase(text) {
     s = s.replace(time[0], " ");
   }
 
-  for (const [label, rx] of MATERIALS) {
-    const match = s.match(rx);
-    if (match) { result.material = label; s = s.replace(match[0], " "); break; }
-  }
-
   while (CMD_RX.test(s)) s = s.replace(CMD_RX, " ");
   s = s
     .replace(/[;,]+/g, " ")
@@ -2920,7 +2942,6 @@ function applyModelPhrase(text) {
   if (parsed.isFromArchive) {
     els.mName.value = parsed.name;
     if (parsed.price > 0) els.mPrice.value = String(parsed.price);
-    if (parsed.material) els.mMaterial.value = parsed.material;
     if (parsed.weight > 0) els.mWeight.value = String(parsed.weight);
     if (parsed.printMin > 0) els.mPrint.value = String(parsed.printMin);
     const model = state.models.find((item) => item.id === parsed.modelId);
@@ -2935,7 +2956,6 @@ function applyModelPhrase(text) {
   if (!parsed.name) { toast("Не расслышал название модели", true); input.focus(); return; }
   els.mName.value = parsed.name;
   if (parsed.price > 0) els.mPrice.value = String(parsed.price);
-  if (parsed.material) els.mMaterial.value = parsed.material;
   if (parsed.weight > 0) els.mWeight.value = String(parsed.weight);
   if (parsed.printMin > 0) els.mPrint.value = String(parsed.printMin);
   toast("Заполнено: " + parsed.name);
@@ -3190,6 +3210,24 @@ function bind() {
     state.search = els.search.value;
     render();
   });
+
+  if (els.modelsSearch) {
+    els.modelsSearch.addEventListener("input", () => {
+      state.modelsSearch = els.modelsSearch.value;
+      state.modelsPage = 1;
+      renderArchive();
+    });
+  }
+
+  if (els.modelsPager) {
+    els.modelsPager.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-page]");
+      if (!btn || btn.disabled) return;
+      state.modelsPage = Math.max(1, Number(btn.dataset.page) || 1);
+      renderArchive();
+      els.modelsList.scrollIntoView({ block: "start" });
+    });
+  }
 
   els.sort.addEventListener("change", () => {
     state.sort = els.sort.value;
@@ -3543,7 +3581,6 @@ function init() {
     modelSubmit: $("#model-submit"),
     mName: $("#m-name"),
     mPrice: $("#m-price"),
-    mMaterial: $("#m-material"),
     mLink: $("#m-link"),
     mWeight: $("#m-weight"),
     mPrint: $("#m-print"),
@@ -3554,6 +3591,8 @@ function init() {
     mMic: $("#m-mic"),
     plMic: $("#pl-mic"),
     modelsList: $("#models-list"),
+    modelsSearch: $("#models-search"),
+    modelsPager: $("#models-pager"),
     login: $("#login"),
     loginForm: $("#login-form"),
     keyInput: $("#key-input"),
