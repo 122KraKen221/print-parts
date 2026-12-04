@@ -7,6 +7,7 @@
 const LS_KEY = "pp_key";
 const LS_CACHE = "pp_cache_v1";
 const LS_THEME = "pp_theme";
+const LS_TAB = "pp_tab";
 const MAX_PHOTO_CHARS = 900_000;
 const MAX_AUDIO_CHARS = 2_000_000;
 const AUDIO_CHUNK = 16000;
@@ -36,11 +37,17 @@ const state = {
   parts: [],
   models: [],
   colors: [],
+  orders: [],
+  plastics: [],
   filter: "all",
+  orderFilter: "all",
   search: "",
   sort: "priority",
   selected: new Set(),
   editingId: null,
+  editingModelId: null,
+  editingOrderId: null,
+  editingPlasticId: null,
   pendingPhoto: "",
   editPhoto: "",
   editKeepPhoto: false,
@@ -48,7 +55,7 @@ const state = {
   key: localStorage.getItem(LS_KEY) || "",
   lastSync: null,
   busy: false,
-  editingModelId: null,
+  tab: localStorage.getItem(LS_TAB) || "parts",
   theme: localStorage.getItem(LS_THEME) || "system",
 };
 
@@ -67,6 +74,7 @@ let installPrompt = null;
 let restoreInput = null;
 let lastAutoRefresh = 0;
 let themeMedia = null;
+const printedTimers = new Map();
 
 /* ── Утилиты ─────────────────────────────────────────────── */
 
@@ -119,6 +127,22 @@ function clampPrice(value) {
   const n = Number(String(value ?? "").replace(",", "."));
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.round(Math.min(10_000_000, n) * 100) / 100;
+}
+
+function clampPrinted(value, qty) {
+  const max = clampQty(qty);
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(max, n);
+}
+
+function orderById(id) {
+  return state.orders.find((order) => order.id === id) || null;
+}
+
+function orderTitle(id) {
+  const order = orderById(id);
+  return order ? order.title : "";
 }
 
 function fmtMoney(value) {
@@ -426,6 +450,8 @@ function persistCache() {
     parts: state.parts,
     models: state.models,
     colors: state.colors,
+    orders: state.orders,
+    plastics: state.plastics,
   };
   try {
     localStorage.setItem(LS_CACHE, JSON.stringify(payload));
@@ -447,6 +473,8 @@ function restoreCache() {
       state.parts = parts;
       if (Array.isArray(data.models)) state.models = data.models;
       if (Array.isArray(data.colors)) state.colors = data.colors;
+      if (Array.isArray(data.orders)) state.orders = data.orders;
+      if (Array.isArray(data.plastics)) state.plastics = data.plastics;
       if (data.savedAt) state.lastSync = new Date(data.savedAt);
       render();
       renderArchive();
@@ -470,6 +498,8 @@ async function refresh({ quiet = false } = {}) {
     state.parts = incoming;
     if (Array.isArray(data.models)) state.models = data.models;
     if (Array.isArray(data.colors)) state.colors = data.colors;
+    if (Array.isArray(data.orders)) state.orders = data.orders;
+    if (Array.isArray(data.plastics)) state.plastics = data.plastics;
     state.lastSync = new Date();
     lastAutoRefresh = Date.now();
     persistCache();
@@ -637,9 +667,15 @@ function visibleParts() {
   const query = state.search.trim().toLowerCase();
   let list = state.parts.filter((part) => state.filter === "all" || part.status === state.filter);
 
+  if (state.orderFilter === "none") {
+    list = list.filter((part) => !part.orderId);
+  } else if (state.orderFilter !== "all") {
+    list = list.filter((part) => part.orderId === state.orderFilter);
+  }
+
   if (query) {
     list = list.filter((part) =>
-      [part.name, part.material, part.color, part.note, part.link]
+      [part.name, part.material, part.color, part.note, part.link, orderTitle(part.orderId)]
         .some((value) => String(value || "").toLowerCase().includes(query))
     );
   }
@@ -704,6 +740,11 @@ function render() {
   els.selectAll.indeterminate = !allChecked && list.some((part) => state.selected.has(part.id));
 
   updateBulkBar();
+  renderTabs();
+  renderOrders();
+  renderOrderOptions();
+  renderPlastics();
+  renderArchive();
 }
 
 function plural(n, one, few, many) {
@@ -721,6 +762,8 @@ function partRowHtml(part) {
   const checked = state.selected.has(part.id) ? " checked" : "";
   const price = clampPrice(part.price);
   const total = totalOf(part);
+  const printed = clampPrinted(part.printedQty, part.qty);
+  const orderName = part.orderId ? orderTitle(part.orderId) : "";
   const thumb = part.photo
     ? `<img src="${esc(part.photo)}" alt="" loading="lazy" data-photo>`
     : part.hasPhoto
@@ -738,10 +781,10 @@ function partRowHtml(part) {
       <div class="p-main">
         <div class="p-title">
           <button type="button" class="p-name" data-edit>${esc(part.name)}</button>
-          <span class="qty-chip">×${part.qty}</span>
         </div>
         <div class="p-meta">
           ${materialLine ? `<span class="badge mat">${esc(materialLine)}</span>` : ""}
+          ${orderName ? `<span class="badge order" title="${esc(orderName)}">${esc(orderName)}</span>` : ""}
           ${part.priority === "high" ? `<span class="badge prio high">${priority.label}</span>` : ""}
           ${part.priority === "low" ? `<span class="badge prio low">${priority.label}</span>` : ""}
           ${part.link ? `<a class="p-link" href="${esc(part.link)}" target="_blank" rel="noopener noreferrer">Модель ↗</a>` : ""}
@@ -749,7 +792,11 @@ function partRowHtml(part) {
           ${part.note ? `<span class="p-note">${esc(part.note)}</span>` : ""}
         </div>
       </div>
-      <div class="p-qty"><b>${part.qty}</b><span>шт</span></div>
+      <div class="p-qty" aria-label="Напечатано ${printed} из ${part.qty}">
+        <button type="button" class="step-btn" data-printed="-1"${printed <= 0 ? " disabled" : ""} aria-label="Уменьшить напечатанное">−</button>
+        <span class="printed-count"><b>${printed}</b> из ${part.qty}</span>
+        <button type="button" class="step-btn" data-printed="1"${printed >= part.qty ? " disabled" : ""} aria-label="Увеличить напечатанное">+</button>
+      </div>
       <div class="p-price"${price > 0 ? "" : ' data-empty="1"'}>
         ${price > 0 ? `<b>${esc(fmtMoney(total))}</b><span>${part.qty > 1 ? esc(fmtMoney(price)) + " × " + part.qty : "за шт"}</span>` : `<span>—</span>`}
       </div>
@@ -772,6 +819,206 @@ function emptyHtml() {
         ? "Попробуйте изменить фильтр или поисковый запрос."
         : "Продиктуйте первую деталь — она появится здесь и сразу станет доступна на всех устройствах."}</p>
     </div>`;
+}
+
+/* ── Вкладки, заказы и пластики ─────────────────────────── */
+
+function switchTab(tab) {
+  const valid = ["parts", "orders", "models", "plastics"];
+  const next = valid.includes(tab) ? tab : "parts";
+  state.tab = next;
+  try { localStorage.setItem(LS_TAB, next); } catch {}
+  for (const button of document.querySelectorAll("[data-tab]")) {
+    const active = button.dataset.tab === next;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  }
+  for (const panel of document.querySelectorAll("[data-panel]")) {
+    panel.hidden = panel.dataset.panel !== next;
+  }
+}
+
+function renderTabs() {
+  const setBadge = (el, count) => {
+    if (!el) return;
+    el.textContent = count ? String(count) : "";
+    el.hidden = !count;
+  };
+  setBadge(els.tabBadgeOrders, state.orders.filter((order) => order.status === "active").length);
+  setBadge(els.tabBadgeModels, state.models.length);
+  setBadge(els.tabBadgePlastics, state.plastics.length);
+}
+
+function orderOptionsHtml({ includeDone = false, selected = "", noneLabel = "Без заказа" } = {}) {
+  const options = [];
+  if (noneLabel !== null) options.push(`<option value="">${esc(noneLabel)}</option>`);
+  const sorted = [...state.orders].sort((a, b) => {
+    if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+    return new Date(b.createdAt) - new Date(a.createdAt);
+  });
+  for (const order of sorted) {
+    if (!includeDone && order.status !== "active") continue;
+    const suffix = order.status === "done" ? " (архив)" : "";
+    options.push(
+      `<option value="${esc(order.id)}"${order.id === selected ? " selected" : ""}>${esc(order.title + suffix)}</option>`
+    );
+  }
+  return options.join("");
+}
+
+function renderOrderOptions() {
+  if (els.fOrder) {
+    const current = els.fOrder.value;
+    els.fOrder.innerHTML = orderOptionsHtml();
+    if ([...els.fOrder.options].some((option) => option.value === current)) els.fOrder.value = current;
+  }
+  if (els.eOrder) {
+    const current = els.eOrder.value;
+    els.eOrder.innerHTML = orderOptionsHtml({ includeDone: true });
+    if ([...els.eOrder.options].some((option) => option.value === current)) els.eOrder.value = current;
+  }
+  if (els.orderFilter) {
+    const current = state.orderFilter;
+    const sorted = [...state.orders].sort((a, b) => {
+      if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+    const options = [
+      `<option value="all">Все заказы</option>`,
+      `<option value="none">Без заказа</option>`,
+      ...sorted.map((order) => `<option value="${esc(order.id)}">${esc(order.title + (order.status === "done" ? " (архив)" : ""))}</option>`),
+    ];
+    els.orderFilter.innerHTML = options.join("");
+    if ([...els.orderFilter.options].some((option) => option.value === current)) {
+      els.orderFilter.value = current;
+    } else {
+      state.orderFilter = "all";
+      els.orderFilter.value = "all";
+    }
+  }
+}
+
+function orderStats(orderId) {
+  const parts = state.parts.filter((part) => part.orderId === orderId);
+  let qty = 0;
+  let printed = 0;
+  let sum = 0;
+  for (const part of parts) {
+    qty += Number(part.qty) || 0;
+    printed += clampPrinted(part.printedQty, part.qty);
+    sum += totalOf(part);
+  }
+  return { parts, qty, printed, sum };
+}
+
+function orderCardHtml(order, archived) {
+  const stats = orderStats(order.id);
+  const progress = stats.qty ? Math.round((stats.printed / stats.qty) * 100) : 0;
+  const partsHtml = stats.parts.length
+    ? stats.parts.map((part) => `
+        <button type="button" class="order-part${part.status === "done" ? " is-done" : ""}" data-order-part="${esc(part.id)}">
+          <b>${esc(part.name)}</b> ×${part.qty}
+        </button>`).join("")
+    : `<span class="order-empty" style="padding:0">В заказе пока нет деталей</span>`;
+  const actions = archived
+    ? `<button type="button" data-order-restore>Вернуть</button>
+       <button type="button" class="danger" data-order-delete>Удалить</button>`
+    : `<button type="button" data-order-edit>Переименовать</button>
+       <button type="button" data-order-complete>Завершить</button>
+       <button type="button" class="danger" data-order-delete>Удалить</button>`;
+
+  return `
+    <div class="order-card${archived ? " is-done" : ""}" data-order-id="${esc(order.id)}">
+      <div class="order-head">
+        <div class="order-title-wrap">
+          <div class="order-title">${esc(order.title)}</div>
+          <span class="order-meta">${stats.parts.length} ${plural(stats.parts.length, "деталь", "детали", "деталей")} · ${stats.qty} шт · ${esc(fmtMoney(stats.sum))}</span>
+          ${order.note ? `<div class="order-note">${esc(order.note)}</div>` : ""}
+        </div>
+        <div class="order-actions">${actions}</div>
+      </div>
+      <div class="order-progress">
+        <div class="progress"><div class="progress-bar" style="width:${progress}%"></div></div>
+        <span>${stats.printed} из ${stats.qty}</span>
+      </div>
+      <div class="order-parts">${partsHtml}</div>
+    </div>`;
+}
+
+function renderOrders() {
+  if (!els.ordersActive || !els.ordersDone) return;
+  const active = state.orders
+    .filter((order) => order.status === "active")
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const done = state.orders
+    .filter((order) => order.status === "done")
+    .sort((a, b) => new Date(b.completedAt || b.updatedAt || b.createdAt) - new Date(a.completedAt || a.updatedAt || a.createdAt));
+
+  els.ordersActive.innerHTML = active.length
+    ? active.map((order) => orderCardHtml(order, false)).join("")
+    : `<p class="order-empty">Пока нет активных заказов. Создайте первый и добавьте в него детали.</p>`;
+  els.ordersDone.innerHTML = done.length
+    ? done.map((order) => orderCardHtml(order, true)).join("")
+    : `<p class="order-empty">В архиве пока пусто.</p>`;
+  renderUnassigned();
+}
+
+function renderUnassigned() {
+  if (!els.ordersUnassigned) return;
+  const known = new Set(state.orders.map((order) => order.id));
+  const list = state.parts.filter((part) => !part.orderId || !known.has(part.orderId));
+  if (!list.length) {
+    els.ordersUnassigned.innerHTML = `<p class="order-empty">Все детали распределены по заказам.</p>`;
+    return;
+  }
+  const active = state.orders
+    .filter((order) => order.status === "active")
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const options = [`<option value="">Без заказа</option>`]
+    .concat(active.map((order) => `<option value="${esc(order.id)}">${esc(order.title)}</option>`))
+    .join("");
+  els.ordersUnassigned.innerHTML = list.map((part) => {
+    const meta = [part.material, part.color, part.qty + " шт"].filter(Boolean).join(" · ");
+    return `
+      <div class="unassigned-item" data-part-id="${esc(part.id)}">
+        <div class="unassigned-main">
+          <b>${esc(part.name)}</b>
+          <span>${esc(meta)}</span>
+        </div>
+        <select class="assign-order" data-assign-order aria-label="Заказ для ${esc(part.name)}">${options}</select>
+      </div>`;
+  }).join("");
+}
+
+function renderPlastics() {
+  if (!els.plasticsList) return;
+  const list = [...state.plastics].sort((a, b) =>
+    String(a.name).localeCompare(String(b.name), "ru") || String(a.color).localeCompare(String(b.color), "ru")
+  );
+  els.plasticsList.innerHTML = list.length
+    ? list.map((plastic) => {
+      const title = [plastic.name, plastic.color].filter(Boolean).join(" · ");
+      const meta = [plastic.manufacturer, plastic.note].filter(Boolean).join(" · ");
+      return `
+        <div class="archive-item plastic-item" data-plastic-id="${esc(plastic.id)}">
+          <span class="plastic-dot" style="background:${esc(plastic.hex || "#cbd5e1")}"></span>
+          <div class="plastic-main">
+            <b>${esc(title)}</b>
+            <span>${esc(meta || "без производителя")}</span>
+          </div>
+          ${plastic.price > 0 ? `<div class="plastic-price"><b>${esc(fmtMoney(plastic.price))}</b><span>цена</span></div>` : ""}
+          ${plastic.link ? `<a class="plastic-link" href="${esc(plastic.link)}" target="_blank" rel="noopener noreferrer">Купить ↗</a>` : ""}
+          <div class="archive-item-actions">
+            <button type="button" class="icon-btn" data-plastic-edit aria-label="Изменить ${esc(title)}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>
+            </button>
+            <button type="button" class="icon-btn danger" data-plastic-delete aria-label="Удалить ${esc(title)}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/></svg>
+            </button>
+          </div>
+        </div>`;
+    }).join("")
+    : `<p class="archive-empty">Пластиков пока нет. Добавьте первый — материал, цвет и цену.</p>`;
 }
 
 /* ── Работа с формой добавления ──────────────────────────── */
@@ -828,6 +1075,7 @@ async function addPart() {
     id: partId,
     name: parsed.name || raw,
     qty: clampQty(els.fQty.value),
+    printedQty: 0,
     material: els.fMaterial.value.trim(),
     color: els.fColor.value.trim(),
     priority: els.fPriority.value,
@@ -835,6 +1083,7 @@ async function addPart() {
     link: els.fLink.value.trim(),
     note: els.fNote.value.trim(),
     price: clampPrice(els.fPrice ? els.fPrice.value : 0),
+    orderId: els.fOrder ? els.fOrder.value : "",
   };
 
   state.busy = true;
@@ -888,6 +1137,7 @@ function resetAddForm() {
   els.fMaterial.value = "";
   els.fColor.value = "";
   els.fPriority.value = "normal";
+  if (els.fOrder) els.fOrder.value = "";
   els.fLink.value = "";
   els.fNote.value = "";
   els.fPhoto.value = "";
@@ -964,8 +1214,17 @@ async function changeStatus(id, status) {
   const part = state.parts.find((item) => item.id === id);
   if (!part || part.status === status || !STATUS[status]) return;
 
-  const previous = part.status;
+  const previousStatus = part.status;
+  const previousPrinted = part.printedQty;
+  const previousPrintedAt = part.printedAt;
   part.status = status;
+  if (status === "done") {
+    part.printedQty = clampQty(part.qty);
+    part.printedAt = part.printedAt || new Date().toISOString();
+  } else if (previousStatus === "done") {
+    part.printedQty = 0;
+    part.printedAt = null;
+  }
   render();
 
   try {
@@ -982,11 +1241,63 @@ async function changeStatus(id, status) {
     toast(part.name + " — " + STATUS[status].label.toLowerCase());
     vibrate(8);
   } catch (error) {
-    part.status = previous;
+    part.status = previousStatus;
+    part.printedQty = previousPrinted;
+    part.printedAt = previousPrintedAt;
     persistCache();
     render();
     if (error.status === 401) showLogin();
     else toast(error.message, true);
+  }
+}
+
+function changePrinted(id, delta) {
+  const part = state.parts.find((item) => item.id === id);
+  if (!part) return;
+  const qty = clampQty(part.qty);
+  const current = clampPrinted(part.printedQty, qty);
+  const next = Math.max(0, Math.min(qty, current + delta));
+  if (next === current) return;
+
+  part.printedQty = next;
+  if (next >= qty) {
+    part.status = "done";
+    part.printedAt = part.printedAt || new Date().toISOString();
+  } else if (part.status === "done") {
+    part.status = next > 0 ? "printing" : "needed";
+    part.printedAt = null;
+  }
+  persistCache();
+  render();
+  vibrate(6);
+
+  clearTimeout(printedTimers.get(id));
+  printedTimers.set(id, setTimeout(() => savePrinted(id, next), 320));
+}
+
+async function savePrinted(id, value) {
+  printedTimers.delete(id);
+  const part = state.parts.find((item) => item.id === id);
+  if (!part || clampPrinted(part.printedQty, part.qty) !== value) return;
+
+  try {
+    const data = await api("/parts/" + encodeURIComponent(id), {
+      method: "PATCH",
+      retries: 1,
+      body: JSON.stringify({ printedQty: value }),
+    });
+    if (clampPrinted(part.printedQty, part.qty) !== value) return;
+    replacePart(data.part);
+    state.lastSync = new Date();
+    persistCache();
+    render();
+    setSync("ok");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else {
+      toast(error.message, true);
+      refresh({ quiet: true });
+    }
   }
 }
 
@@ -999,8 +1310,14 @@ async function openEdit(id) {
   state.editKeepPhoto = Boolean(part.hasPhoto && !part.photo);
   els.eName.value = part.name;
   els.eQty.value = part.qty;
+  if (els.ePrinted) {
+    els.ePrinted.max = String(clampQty(part.qty));
+    els.ePrinted.value = clampPrinted(part.printedQty, part.qty);
+  }
+  if (els.eOrder) els.eOrder.value = part.orderId || "";
   if (els.ePrice) els.ePrice.value = clampPrice(part.price) > 0 ? String(clampPrice(part.price)) : "";
   updateEditTotal();
+  updateEditPrinted();
   els.eMaterial.value = part.material || "";
   els.eColor.value = part.color || "";
   els.ePriority.value = part.priority || "normal";
@@ -1031,6 +1348,13 @@ function updateEditTotal() {
   const price = clampPrice(els.ePrice ? els.ePrice.value : 0);
   const qty = clampQty(els.eQty ? els.eQty.value : 1);
   els.eTotal.textContent = price > 0 ? fmtMoney(price * qty) : "0 ₽";
+}
+
+function updateEditPrinted() {
+  if (!els.ePrinted) return;
+  const qty = clampQty(els.eQty ? els.eQty.value : 1);
+  els.ePrinted.max = String(qty);
+  if (els.ePrintedOf) els.ePrintedOf.textContent = "из " + qty;
 }
 
 function renderEditPhoto() {
@@ -1097,9 +1421,11 @@ async function saveEdit(event) {
   const current = state.parts.find((part) => part.id === id);
   const newPhoto = state.editPhoto;
   const photoChanged = Boolean(newPhoto) && newPhoto !== (current && current.photo ? current.photo : "");
+  const qty = clampQty(els.eQty.value);
   const payload = {
     name: els.eName.value.trim(),
-    qty: clampQty(els.eQty.value),
+    qty,
+    printedQty: clampPrinted(els.ePrinted ? els.ePrinted.value : 0, qty),
     material: els.eMaterial.value.trim(),
     color: els.eColor.value.trim(),
     priority: els.ePriority.value,
@@ -1107,6 +1433,7 @@ async function saveEdit(event) {
     link: els.eLink.value.trim(),
     note: els.eNote.value.trim(),
     price: clampPrice(els.ePrice ? els.ePrice.value : 0),
+    orderId: els.eOrder ? els.eOrder.value : "",
   };
   if (!newPhoto && !state.editKeepPhoto) payload.photo = "";
   if (!payload.name) { toast("Укажите название", true); els.eName.focus(); return; }
@@ -1193,6 +1520,7 @@ async function bulkAction(action) {
       for (const part of state.parts) {
         if (!ids.includes(part.id)) continue;
         part.status = action;
+        part.printedQty = action === "done" ? clampQty(part.qty) : 0;
         part.printedAt = action === "done" ? part.printedAt || now : null;
         part.updatedAt = now;
       }
@@ -1245,6 +1573,8 @@ async function submitLogin(event) {
     state.parts = Array.isArray(data.parts) ? data.parts : [];
     if (Array.isArray(data.models)) state.models = data.models;
     if (Array.isArray(data.colors)) state.colors = data.colors;
+    if (Array.isArray(data.orders)) state.orders = data.orders;
+    if (Array.isArray(data.plastics)) state.plastics = data.plastics;
     state.lastSync = new Date();
     persistCache();
     hideLogin();
@@ -1271,6 +1601,8 @@ function logout() {
   localStorage.removeItem(LS_CACHE);
   state.key = "";
   state.parts = [];
+  state.orders = [];
+  state.plastics = [];
   state.selected.clear();
   render();
   showLogin(true);
@@ -1303,12 +1635,14 @@ function csvCell(value) {
 
 function exportCsv() {
   if (!state.parts.length) { toast("Список пуст"); return; }
-  const rows = [["Название", "Количество", "Цена за шт", "Сумма", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Напечатано"]];
+  const rows = [["Название", "Заказ", "Количество", "Напечатано", "Цена за шт", "Сумма", "Материал", "Цвет", "Приоритет", "Статус", "Ссылка", "Заметка", "Добавлено", "Дата печати"]];
   const sorted = [...state.parts].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   for (const part of sorted) {
     rows.push([
       part.name,
+      part.orderId ? orderTitle(part.orderId) : "",
       part.qty,
+      clampPrinted(part.printedQty, part.qty),
       clampPrice(part.price),
       totalOf(part),
       part.material,
@@ -1345,11 +1679,13 @@ async function exportJson() {
 
   const payload = {
     app: "print-parts",
-    version: 2,
+    version: 3,
     exportedAt: new Date().toISOString(),
     parts,
     models: state.models,
     colors: state.colors,
+    orders: state.orders,
+    plastics: state.plastics,
   };
   download(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), "detali-backup-" + stamp() + ".json");
   setSync("ok");
@@ -1376,6 +1712,8 @@ async function importJson(file) {
         parts: light,
         models: Array.isArray(data.models) ? data.models : [],
         colors: Array.isArray(data.colors) ? data.colors : [],
+        orders: Array.isArray(data.orders) ? data.orders : [],
+        plastics: Array.isArray(data.plastics) ? data.plastics : [],
       }),
     });
     let photoErrors = 0;
@@ -1488,28 +1826,219 @@ function renderArchive() {
     : `<p class="archive-empty">Цветов пока нет. Продиктованный цвет добавится сам или добавьте его здесь.</p>`;
 }
 
-function openArchive(tab = "models") {
-  if (!els.archive) return;
-  renderArchive();
-  switchArchiveTab(tab);
-  els.archive.hidden = false;
-  document.body.style.overflow = "hidden";
-  setTimeout(() => els.mName && els.mName.focus(), 50);
+function upsertOrder(order) {
+  const index = state.orders.findIndex((item) => item.id === order.id);
+  if (index >= 0) state.orders[index] = order;
+  else state.orders.push(order);
 }
 
-function closeArchive() {
-  if (!els.archive) return;
-  els.archive.hidden = true;
-  resetModelForm();
-  document.body.style.overflow = els.modal.hidden && els.login.hidden ? "" : "hidden";
+function upsertPlastic(plastic) {
+  const index = state.plastics.findIndex((item) => item.id === plastic.id);
+  if (index >= 0) state.plastics[index] = plastic;
+  else state.plastics.push(plastic);
 }
 
-function switchArchiveTab(tab) {
-  for (const button of document.querySelectorAll("[data-archive-tab]")) {
-    button.classList.toggle("active", button.dataset.archiveTab === tab);
+function resetOrderForm() {
+  state.editingOrderId = null;
+  if (!els.orderForm) return;
+  els.orderForm.reset();
+  els.oTitle.value = "";
+  els.oNote.value = "";
+  els.oCancel.hidden = true;
+  els.oSubmit.textContent = "Создать заказ";
+}
+
+function startEditOrder(id) {
+  const order = orderById(id);
+  if (!order) return;
+  state.editingOrderId = id;
+  els.oTitle.value = order.title;
+  els.oNote.value = order.note || "";
+  els.oCancel.hidden = false;
+  els.oSubmit.textContent = "Сохранить";
+  els.oTitle.focus();
+}
+
+async function saveOrder(event) {
+  event.preventDefault();
+  const title = els.oTitle.value.trim();
+  if (!title) { els.oTitle.focus(); return; }
+  const id = state.editingOrderId;
+  const payload = { title, note: els.oNote.value.trim() };
+
+  setSync("saving");
+  try {
+    const data = await api(id ? "/orders/" + encodeURIComponent(id) : "/orders", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify(payload),
+    });
+    if (data && data.order) {
+      upsertOrder(data.order);
+      persistCache();
+      resetOrderForm();
+      render();
+      toast(id ? "Заказ обновлён" : "Заказ создан");
+    }
+    setSync("ok");
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
   }
-  if (els.archiveModels) els.archiveModels.hidden = tab !== "models";
-  if (els.archiveColors) els.archiveColors.hidden = tab !== "colors";
+}
+
+async function setOrderStatus(id, status) {
+  const order = orderById(id);
+  if (!order || order.status === status) return;
+  const previous = order.status;
+  order.status = status;
+  render();
+  try {
+    const data = await api("/orders/" + encodeURIComponent(id), {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+    if (data && data.order) upsertOrder(data.order);
+    persistCache();
+    render();
+    toast(status === "done" ? "Заказ перемещён в архив" : "Заказ возвращён в работу");
+  } catch (error) {
+    order.status = previous;
+    render();
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+async function removeOrder(id) {
+  const order = orderById(id);
+  if (!order) return;
+  if (!confirm("Удалить заказ «" + order.title + "»? Детали останутся в списке, но без заказа.")) return;
+  try {
+    await api("/orders/" + encodeURIComponent(id), { method: "DELETE" });
+    state.orders = state.orders.filter((item) => item.id !== id);
+    for (const part of state.parts) {
+      if (part.orderId === id) part.orderId = "";
+    }
+    if (state.editingOrderId === id) resetOrderForm();
+    if (state.orderFilter === id) state.orderFilter = "all";
+    persistCache();
+    render();
+    toast("Заказ удалён");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+async function assignPartOrder(partId, orderId) {
+  const part = state.parts.find((item) => item.id === partId);
+  if (!part) return;
+  const previous = part.orderId || "";
+  if (previous === orderId) return;
+
+  part.orderId = orderId;
+  render();
+  try {
+    const data = await api("/parts/" + encodeURIComponent(partId), {
+      method: "PATCH",
+      retries: 1,
+      body: JSON.stringify({ orderId }),
+    });
+    replacePart(data.part);
+    state.lastSync = new Date();
+    persistCache();
+    render();
+    toast(orderId ? "Деталь добавлена в заказ" : "Деталь убрана из заказа");
+  } catch (error) {
+    part.orderId = previous;
+    render();
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+function resetPlasticForm() {
+  state.editingPlasticId = null;
+  if (!els.plasticForm) return;
+  els.plasticForm.reset();
+  els.plHex.value = "#f97316";
+  els.plPrice.value = "";
+  els.plCancel.hidden = true;
+  els.plSubmit.textContent = "Добавить пластик";
+}
+
+function startEditPlastic(id) {
+  const plastic = state.plastics.find((item) => item.id === id);
+  if (!plastic) return;
+  state.editingPlasticId = id;
+  els.plName.value = plastic.name;
+  els.plColor.value = plastic.color || "";
+  els.plHex.value = plastic.hex || "#f97316";
+  els.plPrice.value = clampPrice(plastic.price) > 0 ? String(clampPrice(plastic.price)) : "";
+  els.plManufacturer.value = plastic.manufacturer || "";
+  els.plLink.value = plastic.link || "";
+  els.plNote.value = plastic.note || "";
+  els.plCancel.hidden = false;
+  els.plSubmit.textContent = "Сохранить";
+  els.plName.focus();
+}
+
+async function savePlastic(event) {
+  event.preventDefault();
+  const name = els.plName.value.trim();
+  if (!name) { els.plName.focus(); return; }
+
+  const payload = {
+    name,
+    color: els.plColor.value.trim(),
+    hex: els.plHex.value,
+    price: clampPrice(els.plPrice.value),
+    manufacturer: els.plManufacturer.value.trim(),
+    link: els.plLink.value.trim(),
+    note: els.plNote.value.trim(),
+  };
+  const id = state.editingPlasticId;
+  setSync("saving");
+  try {
+    const data = await api(id ? "/plastics/" + encodeURIComponent(id) : "/plastics", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify(payload),
+    });
+    if (data && data.plastic) {
+      upsertPlastic(data.plastic);
+      if (payload.color) rememberColor(payload.color);
+      persistCache();
+      renderPlastics();
+      renderTabs();
+      resetPlasticForm();
+      toast(id ? "Пластик обновлён" : "Пластик добавлен");
+    }
+    setSync("ok");
+  } catch (error) {
+    setSync("ok");
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
+}
+
+async function removePlastic(id) {
+  const plastic = state.plastics.find((item) => item.id === id);
+  if (!plastic) return;
+  const title = [plastic.name, plastic.color].filter(Boolean).join(" · ");
+  if (!confirm("Удалить «" + title + "» из пластиков?")) return;
+  try {
+    await api("/plastics/" + encodeURIComponent(id), { method: "DELETE" });
+    state.plastics = state.plastics.filter((item) => item.id !== id);
+    if (state.editingPlasticId === id) resetPlasticForm();
+    persistCache();
+    renderPlastics();
+    renderTabs();
+    toast("Пластик удалён");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  }
 }
 
 function resetModelForm() {
@@ -1535,7 +2064,6 @@ function startEditModel(id) {
   els.mLink.value = model.link || "";
   els.modelCancel.hidden = false;
   els.modelSubmit.textContent = "Сохранить";
-  switchArchiveTab("models");
   els.mName.focus();
 }
 
@@ -1564,6 +2092,7 @@ async function saveModel(event) {
       persistCache();
       renderArchive();
       renderDatalists();
+      renderTabs();
       resetModelForm();
       toast(id ? "Модель обновлена" : "Модель добавлена в архив");
     }
@@ -1613,6 +2142,7 @@ async function removeArchiveItem(kind, id) {
     persistCache();
     renderArchive();
     renderDatalists();
+    renderTabs();
     toast("Удалено из архива");
   } catch (error) {
     if (error.status === 401) showLogin();
@@ -2013,7 +2543,12 @@ function bind() {
   }
 
   if (els.ePrice) els.ePrice.addEventListener("input", updateEditTotal);
-  if (els.eQty) els.eQty.addEventListener("input", updateEditTotal);
+  if (els.eQty) {
+    els.eQty.addEventListener("input", () => {
+      updateEditTotal();
+      updateEditPrinted();
+    });
+  }
 
   els.photoBtn.addEventListener("click", () => els.fPhoto.click());
   els.fPhoto.addEventListener("change", (event) => {
@@ -2038,6 +2573,12 @@ function bind() {
     if (load) {
       const row = load.closest(".part-row");
       if (row) loadPartPhoto(row.dataset.id);
+      return;
+    }
+    const step = event.target.closest("[data-printed]");
+    if (step) {
+      const row = step.closest(".part-row");
+      if (row) changePrinted(row.dataset.id, Number(step.dataset.printed) || 0);
       return;
     }
     const image = event.target.closest("img[data-photo]");
@@ -2092,6 +2633,61 @@ function bind() {
     render();
   });
 
+  if (els.orderFilter) {
+    els.orderFilter.addEventListener("change", () => {
+      state.orderFilter = els.orderFilter.value;
+      render();
+    });
+  }
+
+  for (const button of document.querySelectorAll("[data-tab]")) {
+    button.addEventListener("click", () => switchTab(button.dataset.tab));
+  }
+
+  if (els.orderForm) els.orderForm.addEventListener("submit", saveOrder);
+  if (els.oCancel) els.oCancel.addEventListener("click", resetOrderForm);
+  if (els.ordersActive) {
+    els.ordersActive.addEventListener("click", (event) => {
+      const card = event.target.closest("[data-order-id]");
+      if (!card) return;
+      const id = card.dataset.orderId;
+      if (event.target.closest("[data-order-edit]")) { startEditOrder(id); return; }
+      if (event.target.closest("[data-order-complete]")) { setOrderStatus(id, "done"); return; }
+      if (event.target.closest("[data-order-delete]")) { removeOrder(id); return; }
+      const part = event.target.closest("[data-order-part]");
+      if (part) openEdit(part.dataset.orderPart);
+    });
+  }
+  if (els.ordersDone) {
+    els.ordersDone.addEventListener("click", (event) => {
+      const card = event.target.closest("[data-order-id]");
+      if (!card) return;
+      const id = card.dataset.orderId;
+      if (event.target.closest("[data-order-restore]")) { setOrderStatus(id, "active"); return; }
+      if (event.target.closest("[data-order-delete]")) { removeOrder(id); return; }
+      const part = event.target.closest("[data-order-part]");
+      if (part) openEdit(part.dataset.orderPart);
+    });
+  }
+  if (els.ordersUnassigned) {
+    els.ordersUnassigned.addEventListener("change", (event) => {
+      if (!event.target.classList.contains("assign-order")) return;
+      const row = event.target.closest("[data-part-id]");
+      if (row) assignPartOrder(row.dataset.partId, event.target.value);
+    });
+  }
+
+  if (els.plasticForm) els.plasticForm.addEventListener("submit", savePlastic);
+  if (els.plCancel) els.plCancel.addEventListener("click", resetPlasticForm);
+  if (els.plasticsList) {
+    els.plasticsList.addEventListener("click", (event) => {
+      const row = event.target.closest("[data-plastic-id]");
+      if (!row) return;
+      if (event.target.closest("[data-plastic-edit]")) { startEditPlastic(row.dataset.plasticId); return; }
+      if (event.target.closest("[data-plastic-delete]")) { removePlastic(row.dataset.plasticId); }
+    });
+  }
+
   els.menuBtn.addEventListener("click", () => toggleMenu());
   els.menuPop.addEventListener("click", (event) => {
     const themeButton = event.target.closest("[data-theme-choice]");
@@ -2105,7 +2701,7 @@ function bind() {
     toggleMenu(false);
     const action = item.dataset.menu;
     if (action === "refresh") refresh();
-    if (action === "archive") openArchive();
+    if (action === "archive") switchTab("models");
     if (action === "csv") exportCsv();
     if (action === "backup") exportJson();
     if (action === "restore") restoreInput.click();
@@ -2137,32 +2733,30 @@ function bind() {
   els.editForm.addEventListener("submit", saveEdit);
   els.deleteBtn.addEventListener("click", deletePart);
 
-  els.archive.addEventListener("click", (event) => {
-    if (event.target === els.archive) { closeArchive(); return; }
-  });
-  els.archiveClose.addEventListener("click", closeArchive);
-  els.archive.addEventListener("click", (event) => {
-    const tab = event.target.closest("[data-archive-tab]");
-    if (tab) { switchArchiveTab(tab.dataset.archiveTab); return; }
-
-    const edit = event.target.closest("[data-model-edit]");
-    if (edit) {
-      const row = edit.closest("[data-model-id]");
-      if (row) startEditModel(row.dataset.modelId);
-      return;
-    }
-    const modelDelete = event.target.closest("[data-model-delete]");
-    if (modelDelete) {
-      const row = modelDelete.closest("[data-model-id]");
-      if (row) removeArchiveItem("model", row.dataset.modelId);
-      return;
-    }
-    const colorDelete = event.target.closest("[data-color-delete]");
-    if (colorDelete) {
-      const row = colorDelete.closest("[data-color-id]");
-      if (row) removeArchiveItem("color", row.dataset.colorId);
-    }
-  });
+  if (els.modelsList) {
+    els.modelsList.addEventListener("click", (event) => {
+      const edit = event.target.closest("[data-model-edit]");
+      if (edit) {
+        const row = edit.closest("[data-model-id]");
+        if (row) startEditModel(row.dataset.modelId);
+        return;
+      }
+      const modelDelete = event.target.closest("[data-model-delete]");
+      if (modelDelete) {
+        const row = modelDelete.closest("[data-model-id]");
+        if (row) removeArchiveItem("model", row.dataset.modelId);
+      }
+    });
+  }
+  if (els.colorsList) {
+    els.colorsList.addEventListener("click", (event) => {
+      const colorDelete = event.target.closest("[data-color-delete]");
+      if (colorDelete) {
+        const row = colorDelete.closest("[data-color-id]");
+        if (row) removeArchiveItem("color", row.dataset.colorId);
+      }
+    });
+  }
   els.modelForm.addEventListener("submit", saveModel);
   els.modelCancel.addEventListener("click", resetModelForm);
   els.colorForm.addEventListener("submit", saveColor);
@@ -2180,7 +2774,6 @@ function bind() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       if (!els.lightbox.hidden) { closeLightbox(); return; }
-      if (!els.archive.hidden) { closeArchive(); return; }
       if (!els.modal.hidden) { closeModal(); return; }
       if (!els.menuPop.hidden) { toggleMenu(false); return; }
       if (!els.login.hidden && state.key) { hideLogin(); return; }
@@ -2189,10 +2782,12 @@ function bind() {
     const typing = tag === "input" || tag === "textarea" || tag === "select" || event.target.isContentEditable;
     if (!typing && event.key === "/") {
       event.preventDefault();
+      switchTab("parts");
       els.search.focus();
     }
-    if (!typing && (event.key === "n" || event.key === "т") && els.modal.hidden && els.archive.hidden && els.login.hidden) {
+    if (!typing && (event.key === "n" || event.key === "т") && els.modal.hidden && els.login.hidden) {
       event.preventDefault();
+      switchTab("parts");
       els.quickInput.focus();
     }
   });
@@ -2234,6 +2829,7 @@ function init() {
     fMaterial: $("#f-material"),
     fColor: $("#f-color"),
     fPriority: $("#f-priority"),
+    fOrder: $("#f-order"),
     fLink: $("#f-link"),
     fNote: $("#f-note"),
     fPhoto: $("#f-photo"),
@@ -2253,6 +2849,7 @@ function init() {
     colorOptions: $("#color-options"),
     search: $("#search"),
     sort: $("#sort"),
+    orderFilter: $("#order-filter"),
     selectAll: $("#select-all"),
     parts: $("#parts"),
     bulkbar: $("#bulkbar"),
@@ -2264,21 +2861,42 @@ function init() {
     editPhoto: $("#edit-photo"),
     eName: $("#e-name"),
     eQty: $("#e-qty"),
+    ePrinted: $("#e-printed"),
+    ePrintedOf: $("#e-printed-of"),
     ePrice: $("#e-price"),
     eTotal: $("#e-total"),
     eMaterial: $("#e-material"),
     eColor: $("#e-color"),
     ePriority: $("#e-priority"),
     eStatus: $("#e-status"),
+    eOrder: $("#e-order"),
     eLink: $("#e-link"),
     eNote: $("#e-note"),
     eMeta: $("#e-meta"),
     cancelBtn: $("#cancel-btn"),
     deleteBtn: $("#delete-btn"),
-    archive: $("#archive"),
-    archiveClose: $("#archive-close"),
-    archiveModels: $("#archive-models"),
-    archiveColors: $("#archive-colors"),
+    tabBadgeOrders: $("#tab-badge-orders"),
+    tabBadgeModels: $("#tab-badge-models"),
+    tabBadgePlastics: $("#tab-badge-plastics"),
+    orderForm: $("#order-form"),
+    oTitle: $("#o-title"),
+    oNote: $("#o-note"),
+    oCancel: $("#o-cancel"),
+    oSubmit: $("#o-submit"),
+    ordersActive: $("#orders-active"),
+    ordersDone: $("#orders-done"),
+    ordersUnassigned: $("#orders-unassigned"),
+    plasticForm: $("#plastic-form"),
+    plName: $("#pl-name"),
+    plColor: $("#pl-color"),
+    plHex: $("#pl-hex"),
+    plPrice: $("#pl-price"),
+    plManufacturer: $("#pl-manufacturer"),
+    plLink: $("#pl-link"),
+    plNote: $("#pl-note"),
+    plCancel: $("#pl-cancel"),
+    plSubmit: $("#pl-submit"),
+    plasticsList: $("#plastics-list"),
     modelForm: $("#model-form"),
     modelCancel: $("#model-cancel"),
     modelSubmit: $("#model-submit"),
@@ -2314,8 +2932,11 @@ function init() {
 
   initTheme();
   bind();
+  switchTab(state.tab);
   renderDatalists();
   renderArchive();
+  renderPlastics();
+  renderOrderOptions();
   render();
   setSync("loading");
 
