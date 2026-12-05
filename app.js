@@ -3573,7 +3573,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "12";
+const SW_VERSION = "13";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
