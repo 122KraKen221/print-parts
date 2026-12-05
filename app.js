@@ -83,6 +83,8 @@ let dictationTarget = "part";
 let modelPhoto = "";
 // Фото формы пластиков: data URL или прямая ссылка.
 let plasticPhoto = "";
+// Откуда взялось фото в форме добавления: id модели или "" — своё/нет фото.
+let pendingPhotoSource = "";
 
 /* ── Утилиты ─────────────────────────────────────────────── */
 
@@ -1176,6 +1178,30 @@ function syncParsedFields() {
   if (els.fPrint && els.fPrint.dataset.auto !== "0") {
     els.fPrint.value = parsed.printMin > 0 ? String(parsed.printMin) : "";
   }
+
+  // Фото модели из архива переезжает в карточку детали: если в поле узнана
+  // модель с фото — показываем его, если модель сменилась/стёрлась — убираем.
+  const recognized = parsed.modelId ? state.models.find((model) => model.id === parsed.modelId) : null;
+  if (recognized) {
+    // Своё фото не трогаем; фото другой модели заменяем.
+    if (!pendingPhotoSource || pendingPhotoSource === recognized.id) {
+      if (recognized.photo) {
+        setPendingPhoto(recognized.photo, recognized.id);
+      } else if (recognized.hasPhoto && !state.pendingPhoto) {
+        loadModelPhoto(recognized.id).then((photo) => {
+          // Пока фото ехало, модель в поле могла смениться — проверяем ещё раз.
+          if (photo && parsePhrase(els.quickInput.value).modelId === recognized.id && !state.pendingPhoto) {
+            setPendingPhoto(photo, recognized.id);
+          }
+        });
+      }
+    }
+  } else if (pendingPhotoSource && !state.pendingPhoto) {
+    pendingPhotoSource = "";
+  } else if (pendingPhotoSource && state.pendingPhoto) {
+    // В поле уже не та модель, а фото висит от старой — убираем.
+    setPendingPhoto("");
+  }
 }
 
 function sleep(ms) {
@@ -1387,7 +1413,8 @@ async function pickPhoto(file, target) {
   try {
     const data = await compressImage(file);
     if (target === "add") {
-      setPendingPhoto(data);
+      // Своё фото: перекрывает модельное, ввод текста его не заменит.
+      setPendingPhoto(data, "user");
     } else {
       state.editPhoto = data;
       renderEditPhoto();
@@ -1410,8 +1437,8 @@ function pickPhotoByUrl(target) {
     state.editPhoto = clean;
     renderEditPhoto();
   } else {
-    state.pendingPhoto = clean;
-    els.photoPreview.innerHTML = `<img src="${clean}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
+    // Своё фото: перекрывает модельное, ввод текста его не заменит.
+    setPendingPhoto(clean, "user");
   }
   toast("Фото добавлено по ссылке");
 }
@@ -2629,22 +2656,24 @@ function useModelInAddForm(model) {
 // Кладём фото модели в форму добавления: ссылка или data URL уходят с деталью,
 // несобранное фото (hasPhoto) сначала подтянем по кускам.
 function attachModelPhotoToPart(model) {
-  if (model.photo) {
-    setPendingPhoto(model.photo);
+  if (model && model.photo) {
+    setPendingPhoto(model.photo, model.id);
     return;
   }
   setPendingPhoto("");
-  if (!model.hasPhoto) return;
+  if (!model || !model.hasPhoto) return;
   loadModelPhoto(model.id).then((photo) => {
-    // Пользователь мог уже добавить деталь или выбрать своё фото — не мешаем.
-    if (photo && !state.pendingPhoto && els.quickInput.value.trim() === model.name) {
-      setPendingPhoto(photo);
+    // Пользователь мог уже выбрать своё фото — не мешаем; иначе проверяем,
+    // что в поле всё ещё эта модель (по кнопке «В работу» или по диктовке).
+    if (photo && !state.pendingPhoto && parsePhrase(els.quickInput.value).modelId === model.id) {
+      setPendingPhoto(photo, model.id);
     }
   });
 }
 
-function setPendingPhoto(data) {
+function setPendingPhoto(data, source = "") {
   state.pendingPhoto = data;
+  pendingPhotoSource = data ? source : "";
   els.fPhoto.value = "";
   els.photoPreview.innerHTML = data
     ? `<img src="${esc(data)}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`
