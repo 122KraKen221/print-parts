@@ -70,7 +70,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=20">
+  <link rel="stylesheet" href="styles.css?v=21">
 </head>
 <body>
   <div class="app">
@@ -113,7 +113,7 @@
         <hr>
         <button type="button" data-menu="change-key">Сменить ключ на этом устройстве</button>
         <button type="button" data-menu="logout">Выйти</button>
-        <p class="menu-hint">Версия 1.10 · фото модели при диктовке, фото пластиков</p>
+        <p class="menu-hint">Версия 1.11 · папки заказов, словарь для распознавания</p>
       </div>
     </header>
 
@@ -125,6 +125,9 @@
         </button>
         <button class="tab" type="button" role="tab" aria-selected="false" data-tab="plastics">
           Пластики <span class="tab-badge" id="tab-badge-plastics" hidden></span>
+        </button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="dictionary">
+          Словарь <span class="tab-badge" id="tab-badge-dictionary" hidden></span>
         </button>
       </nav>
 
@@ -406,6 +409,23 @@
           <div id="plastics-list" class="archive-list"></div>
         </section>
       </section>
+
+      <section class="tab-panel" id="panel-dictionary" data-panel="dictionary" hidden>
+        <section class="panel-card" aria-labelledby="dictionary-title">
+          <div class="panel-head">
+            <div>
+              <h2 id="dictionary-title">Словарь</h2>
+              <span class="hint">Слова, которые распознаватель должен узнавать: названия деталей, материалы, имена.</span>
+            </div>
+          </div>
+          <form id="dictionary-form" class="dictionary-form">
+            <input id="d-word" type="text" maxlength="80" placeholder="Например: держатель для бумаги" required>
+            <button class="primary" id="d-submit" type="submit">Добавить</button>
+          </form>
+          <p class="archive-hint">Можно добавить несколько слов через запятую. Они подсказывают распознаванию речи, как писать названия.</p>
+          <div id="dictionary-list" class="dictionary-list"></div>
+        </section>
+      </section>
     </main>
   </div>
 
@@ -590,7 +610,7 @@
   </datalist>
   <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=20" defer></script>
+  <script src="app.js?v=21" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {

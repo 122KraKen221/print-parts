@@ -645,6 +645,64 @@ svg { display: block; }
 
 .parts { display: flex; flex-direction: column; }
 
+/* Папки заказов в списке «Работа». */
+.order-folder {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.order-folder + .order-folder, .loose-parts { margin-top: 10px; }
+.order-folder.is-archived .folder-title { color: var(--muted); }
+.folder-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.folder-summary::-webkit-details-marker { display: none; }
+.folder-summary:hover { background: var(--surface-2); }
+.folder-icon {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.folder-icon svg { width: 19px; height: 19px; }
+.folder-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.folder-title { font-size: 14.5px; font-weight: 700; overflow-wrap: anywhere; }
+.folder-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; font-size: 11.5px; color: var(--muted); }
+.folder-stat { white-space: nowrap; }
+.folder-money { color: var(--accent-strong); font-weight: 650; }
+.folder-progress { flex: none; display: flex; align-items: center; gap: 6px; margin-top: 7px; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.folder-progress .progress { width: 46px; flex: none; height: 4px; }
+.folder-caret { flex: none; margin-top: 7px; color: var(--muted-2); transition: transform .15s; }
+.folder-caret svg { width: 16px; height: 16px; display: block; }
+.order-folder[open] .folder-caret { transform: rotate(90deg); }
+.folder-parts { border-top: 1px solid var(--line); }
+.folder-parts .part-row { padding-left: 14px; padding-right: 14px; }
+.loose-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px 6px;
+  border-top: 1px dashed var(--line);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+}
+.loose-head span { font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted); }
+
 .part-row {
   position: relative;
   display: grid;
@@ -1615,6 +1673,63 @@ svg { display: block; }
   background: rgba(255, 255, 255, .14);
   color: #fff;
   font-size: 18px;
+}
+
+/* ── Словарь для распознавания речи ────────────────────── */
+.dictionary-form {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+.dictionary-form input {
+  flex: 1;
+  min-width: 0;
+  height: 46px;
+  padding: 0 13px;
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 16px;
+}
+.dictionary-form .primary { flex: none; padding: 0 18px; }
+.dictionary-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 14px;
+}
+.dictionary-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 4px 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.dict-remove {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 17px;
+  line-height: 1;
+}
+.dict-remove:hover { background: var(--danger-soft); color: var(--danger); }
+
+@media (max-width: 620px) {
+  .folder-progress { display: none; }
+  .folder-icon { width: 30px; height: 30px; border-radius: 9px; }
+  .folder-summary { padding: 11px 12px; }
+  .dictionary-form { flex-direction: column; }
+  .dictionary-form .primary { width: 100%; }
 }
 
 /* ── Тост ──────────────────────────────────────────────── */

@@ -39,6 +39,7 @@ const state = {
   colors: [],
   orders: [],
   plastics: [],
+  dictionary: [],
   filter: "all",
   orderFilter: "all",
   search: "",
@@ -46,6 +47,7 @@ const state = {
   modelsPage: 1,
   sort: "priority",
   selected: new Set(),
+  folderOpen: {},
   editingId: null,
   editingModelId: null,
   editingOrderId: null,
@@ -505,6 +507,7 @@ function persistCache() {
     colors: state.colors,
     orders: state.orders,
     plastics: state.plastics,
+    dictionary: state.dictionary,
   };
   try {
     localStorage.setItem(LS_CACHE, JSON.stringify(payload));
@@ -534,6 +537,7 @@ function restoreCache() {
       if (Array.isArray(data.colors)) state.colors = data.colors;
       if (Array.isArray(data.orders)) state.orders = data.orders;
       if (Array.isArray(data.plastics)) state.plastics = data.plastics;
+      if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary;
       if (data.savedAt) state.lastSync = new Date(data.savedAt);
       render();
       renderArchive();
@@ -559,6 +563,7 @@ async function refresh({ quiet = false } = {}) {
     if (Array.isArray(data.colors)) state.colors = data.colors;
     if (Array.isArray(data.orders)) state.orders = data.orders;
     if (Array.isArray(data.plastics)) state.plastics = data.plastics;
+    if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary;
     state.lastSync = new Date();
     lastAutoRefresh = Date.now();
     persistCache();
@@ -821,7 +826,8 @@ function render() {
     if (!state.parts.some((part) => part.id === id)) state.selected.delete(id);
   }
 
-  els.parts.innerHTML = list.length ? list.map(partRowHtml).join("") : emptyHtml();
+  els.parts.innerHTML = partsListHtml(list);
+  bindFolderToggles();
 
   const allChecked = list.length > 0 && list.every((part) => state.selected.has(part.id));
   els.selectAll.checked = allChecked;
@@ -832,6 +838,7 @@ function render() {
   renderOrders();
   renderOrderOptions();
   renderPlastics();
+  renderDictionary();
   renderArchive();
 }
 
@@ -843,7 +850,7 @@ function plural(n, one, few, many) {
   return many;
 }
 
-function partRowHtml(part) {
+function partRowHtml(part, showOrderBadge = true) {
   const status = STATUS[part.status] || STATUS.needed;
   const priority = PRIORITY[part.priority] || PRIORITY.normal;
   const materialLine = [part.material, part.color].filter(Boolean).join(" · ");
@@ -851,7 +858,7 @@ function partRowHtml(part) {
   const price = clampPrice(part.price);
   const total = totalOf(part);
   const printed = clampPrinted(part.printedQty, part.qty);
-  const orderName = part.orderId ? orderTitle(part.orderId) : "";
+  const orderName = showOrderBadge && part.orderId ? orderTitle(part.orderId) : "";
   const specs = [];
   if (clampWeight(part.weight) > 0) specs.push(fmtWeight(part.weight));
   if (clampPrintMin(part.printMin) > 0) specs.push(fmtPrintMin(part.printMin));
@@ -899,6 +906,110 @@ function partRowHtml(part) {
     </div>`;
 }
 
+function partsStats(parts) {
+  let qty = 0;
+  let printed = 0;
+  let sum = 0;
+  let weight = 0;
+  let printMin = 0;
+  for (const part of parts) {
+    const count = Number(part.qty) || 0;
+    qty += count;
+    printed += clampPrinted(part.printedQty, part.qty);
+    sum += totalOf(part);
+    weight += clampWeight(part.weight) * count;
+    printMin += clampPrintMin(part.printMin) * count;
+  }
+  return { parts, qty, printed, sum, weight, printMin };
+}
+
+function isFolderOpen(order) {
+  if (state.search.trim() || state.filter !== "all" || state.orderFilter !== "all") return true;
+  const saved = state.folderOpen[order.id];
+  if (saved !== undefined) return saved;
+  return order.status === "active";
+}
+
+function orderFolderHtml(order, parts) {
+  const stats = partsStats(parts);
+  const open = isFolderOpen(order);
+  const due = dueInfo(order);
+  const progress = stats.qty ? Math.round((stats.printed / stats.qty) * 100) : 0;
+  const bits = [
+    `<span class="folder-stat">${stats.parts.length} ${plural(stats.parts.length, "деталь", "детали", "деталей")} · ${stats.qty} шт</span>`,
+    stats.sum > 0 ? `<span class="folder-stat folder-money">${esc(fmtMoney(stats.sum))}</span>` : "",
+    stats.printMin > 0 ? `<span class="folder-stat">${esc(fmtPrintMin(stats.printMin))}</span>` : "",
+    stats.weight > 0 ? `<span class="folder-stat">${esc(fmtWeight(stats.weight))}</span>` : "",
+    due ? `<span class="order-due ${due.cls}">${esc(due.text)}</span>` : "",
+  ].filter(Boolean);
+
+  return `
+    <details class="order-folder${order.status === "done" ? " is-archived" : ""}" data-order-folder="${esc(order.id)}"${open ? " open" : ""}>
+      <summary class="folder-summary">
+        <span class="folder-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2.5h8.5A1.5 1.5 0 0 1 21 10v7.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>
+        </span>
+        <span class="folder-main">
+          <span class="folder-title">${esc(order.title)}</span>
+          <span class="folder-stats">${bits.join("")}</span>
+        </span>
+        <span class="folder-progress" aria-label="Напечатано ${stats.printed} из ${stats.qty}">
+          <span class="progress"><span class="progress-bar" style="width:${progress}%"></span></span>
+          <span>${stats.printed}/${stats.qty}</span>
+        </span>
+        <span class="folder-caret" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+        </span>
+      </summary>
+      <div class="folder-parts">${parts.map((part) => partRowHtml(part, false)).join("")}</div>
+    </details>`;
+}
+
+function partsListHtml(list) {
+  if (!list.length) return emptyHtml();
+  const groups = new Map();
+  const loose = [];
+
+  for (const part of list) {
+    const order = part.orderId ? orderById(part.orderId) : null;
+    if (!order) {
+      loose.push(part);
+      continue;
+    }
+    const group = groups.get(order.id);
+    if (group) group.parts.push(part);
+    else groups.set(order.id, { order, parts: [part] });
+  }
+
+  const folders = [...groups.values()].sort((a, b) => {
+    const archived = Number(a.order.status !== "active") - Number(b.order.status !== "active");
+    if (archived) return archived;
+    return new Date(b.order.createdAt || 0) - new Date(a.order.createdAt || 0);
+  });
+
+  if (!folders.length) return loose.map((part) => partRowHtml(part)).join("");
+
+  const foldersHtml = folders.map(({ order, parts }) => orderFolderHtml(order, parts)).join("");
+  if (!loose.length) return foldersHtml;
+
+  return foldersHtml + `
+    <div class="loose-parts">
+      <div class="loose-head">Без заказа <span>${loose.length} ${plural(loose.length, "деталь", "детали", "деталей")}</span></div>
+      ${loose.map((part) => partRowHtml(part)).join("")}
+    </div>`;
+}
+
+function bindFolderToggles() {
+  if (!els.parts) return;
+  for (const folder of els.parts.querySelectorAll("details[data-order-folder]")) {
+    folder.addEventListener("toggle", () => {
+      // При поиске и фильтрах папки раскрываются сами — это не выбор пользователя.
+      if (state.search.trim() || state.filter !== "all" || state.orderFilter !== "all") return;
+      state.folderOpen[folder.dataset.orderFolder] = folder.open;
+    });
+  }
+}
+
 function emptyHtml() {
   const filtered = state.parts.length > 0;
   return `
@@ -916,7 +1027,7 @@ function emptyHtml() {
 /* ── Вкладки, заказы и пластики ─────────────────────────── */
 
 function switchTab(tab) {
-  const valid = ["parts", "models", "plastics"];
+  const valid = ["parts", "models", "plastics", "dictionary"];
   const next = valid.includes(tab) ? tab : "parts";
   state.tab = next;
   // Смена вкладки глушит активную диктовку: микрофон один на всё приложение.
@@ -943,6 +1054,7 @@ function renderTabs() {
   };
   setBadge(els.tabBadgeModels, state.models.length);
   setBadge(els.tabBadgePlastics, state.plastics.length);
+  setBadge(els.tabBadgeDictionary, state.dictionary.length);
 }
 
 function orderOptionsHtml({ includeDone = false, selected = "", noneLabel = "Без заказа" } = {}) {
@@ -995,16 +1107,7 @@ function renderOrderOptions() {
 }
 
 function orderStats(orderId) {
-  const parts = state.parts.filter((part) => part.orderId === orderId);
-  let qty = 0;
-  let printed = 0;
-  let sum = 0;
-  for (const part of parts) {
-    qty += Number(part.qty) || 0;
-    printed += clampPrinted(part.printedQty, part.qty);
-    sum += totalOf(part);
-  }
-  return { parts, qty, printed, sum };
+  return partsStats(state.parts.filter((part) => part.orderId === orderId));
 }
 
 function dueInfo(order) {
@@ -1049,7 +1152,7 @@ function orderCardHtml(order, archived) {
       <div class="order-head">
         <div class="order-title-wrap">
           <div class="order-title">${esc(order.title)}</div>
-          <span class="order-meta">${stats.parts.length} ${plural(stats.parts.length, "деталь", "детали", "деталей")} · ${stats.qty} шт · ${esc(fmtMoney(stats.sum))}</span>
+          <span class="order-meta">${stats.parts.length} ${plural(stats.parts.length, "деталь", "детали", "деталей")} · ${stats.qty} шт · ${esc(fmtMoney(stats.sum))}${stats.printMin > 0 ? " · " + esc(fmtPrintMin(stats.printMin)) : ""}${stats.weight > 0 ? " · " + esc(fmtWeight(stats.weight)) : ""}</span>
           ${due ? `<span class="order-due ${due.cls}">${esc(due.text)}</span>` : ""}
           ${order.note ? `<div class="order-note">${esc(order.note)}</div>` : ""}
         </div>
@@ -1136,6 +1239,93 @@ async function hydratePlasticPhotos() {
     plasticPhotosLoading = false;
   }
   renderPlastics();
+}
+
+function upsertDictionary(item) {
+  if (!item || !item.id) return;
+  const index = state.dictionary.findIndex(
+    (entry) => entry.id === item.id || normalizeKey(entry.word) === normalizeKey(item.word)
+  );
+  if (index >= 0) state.dictionary[index] = { ...state.dictionary[index], ...item };
+  else state.dictionary.push(item);
+}
+
+function renderDictionary() {
+  if (!els.dictionaryList) return;
+  const list = [...state.dictionary].sort((a, b) => String(a.word).localeCompare(String(b.word), "ru"));
+  els.dictionaryList.innerHTML = list.length
+    ? list.map((item) => `
+        <span class="dictionary-item" data-dictionary-id="${esc(item.id)}">
+          <span>${esc(item.word)}</span>
+          <button type="button" class="dict-remove" data-dictionary-delete aria-label="Удалить ${esc(item.word)}">×</button>
+        </span>`).join("")
+    : `<p class="archive-empty">Словарь пуст. Добавьте название детали или материал, который распознаватель должен узнавать.</p>`;
+}
+
+async function addDictionaryWords(event) {
+  event.preventDefault();
+  const raw = els.dWord.value.trim();
+  if (!raw) return;
+
+  const words = [];
+  const seen = new Set();
+  for (const piece of raw.split(/[,;\n]+/)) {
+    const word = piece.replace(/\s+/g, " ").trim().slice(0, 80);
+    const key = normalizeKey(word);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    words.push(word);
+  }
+  if (!words.length) { els.dWord.focus(); return; }
+
+  setSync("saving");
+  let added = 0;
+  let failed = 0;
+  try {
+    for (const word of words) {
+      try {
+        const data = await api("/dictionary", { method: "POST", body: JSON.stringify({ word }) });
+        if (data && data.word) {
+          upsertDictionary(data.word);
+          added += 1;
+        }
+      } catch (error) {
+        if (error.status === 401) { showLogin(); break; }
+        failed += 1;
+      }
+    }
+    if (added) {
+      persistCache();
+      els.dWord.value = "";
+    }
+    renderDictionary();
+    renderTabs();
+    if (added === 1) toast("Слово добавлено");
+    else if (added > 1) toast("Добавлено слов: " + added);
+    else if (failed) toast("Не удалось добавить слово", true);
+  } finally {
+    setSync("ok");
+    els.dWord.focus();
+  }
+}
+
+async function removeDictionaryWord(id) {
+  const item = state.dictionary.find((entry) => entry.id === id);
+  if (!item) return;
+  setSync("saving");
+  try {
+    await api("/dictionary/" + encodeURIComponent(id), { method: "DELETE" });
+    state.dictionary = state.dictionary.filter((entry) => entry.id !== id);
+    persistCache();
+    renderDictionary();
+    renderTabs();
+    toast("Слово удалено");
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
+  } finally {
+    setSync("ok");
+  }
 }
 
 /* ── Работа с формой добавления ──────────────────────────── */
@@ -1913,6 +2103,7 @@ async function submitLogin(event) {
     if (Array.isArray(data.colors)) state.colors = data.colors;
     if (Array.isArray(data.orders)) state.orders = data.orders;
     if (Array.isArray(data.plastics)) state.plastics = data.plastics;
+    if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary;
     state.lastSync = new Date();
     persistCache();
     hideLogin();
@@ -2028,6 +2219,7 @@ async function exportJson() {
     colors: state.colors,
     orders: state.orders,
     plastics: state.plastics,
+    dictionary: state.dictionary,
   };
   download(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), "detali-backup-" + stamp() + ".json");
   setSync("ok");
@@ -2056,6 +2248,7 @@ async function importJson(file) {
         colors: Array.isArray(data.colors) ? data.colors : [],
         orders: Array.isArray(data.orders) ? data.orders : [],
         plastics: Array.isArray(data.plastics) ? data.plastics : [],
+        dictionary: Array.isArray(data.dictionary) ? data.dictionary : [],
       }),
     });
     let photoErrors = 0;
@@ -3484,6 +3677,16 @@ function bind() {
     });
   }
 
+  if (els.dictionaryForm) els.dictionaryForm.addEventListener("submit", addDictionaryWords);
+  if (els.dictionaryList) {
+    els.dictionaryList.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-dictionary-delete]");
+      if (!button) return;
+      const item = button.closest("[data-dictionary-id]");
+      if (item) removeDictionaryWord(item.dataset.dictionaryId);
+    });
+  }
+
   els.menuBtn.addEventListener("click", () => toggleMenu());
   els.menuPop.addEventListener("click", (event) => {
     const themeButton = event.target.closest("[data-theme-choice]");
@@ -3781,6 +3984,10 @@ function init() {
     deleteBtn: $("#delete-btn"),
     tabBadgeModels: $("#tab-badge-models"),
     tabBadgePlastics: $("#tab-badge-plastics"),
+    tabBadgeDictionary: $("#tab-badge-dictionary"),
+    dictionaryForm: $("#dictionary-form"),
+    dWord: $("#d-word"),
+    dictionaryList: $("#dictionary-list"),
     orderForm: $("#order-form"),
     oTitle: $("#o-title"),
     oDue: $("#o-due"),
