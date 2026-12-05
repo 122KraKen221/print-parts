@@ -1284,7 +1284,7 @@ svg { display: block; }
 
 @media (max-width: 900px) { .models-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (max-width: 760px) { .models-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 430px) { .models-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; } }
+@media (max-width: 430px) { .models-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } }
 
 @media (max-width: 620px) {
   .archive-body { padding: 12px 14px calc(16px + env(safe-area-inset-bottom)); }
@@ -1521,6 +1521,30 @@ svg { display: block; }
   border: 1px solid var(--line-strong);
   box-shadow: inset 0 0 0 2px var(--surface);
 }
+/* Фото пластика в карточке — вместо цветового кружка. */
+.plastic-thumb {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  cursor: zoom-in;
+}
+.plastic-photo-btn {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  border: 1px dashed var(--line-strong);
+  background: var(--bg-soft);
+  display: grid;
+  place-items: center;
+  color: var(--muted-2);
+  cursor: pointer;
+  padding: 0;
+}
+.plastic-photo-btn svg { width: 18px; height: 18px; }
 .plastic-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .plastic-main b { font-size: 14px; font-weight: 650; }
 .plastic-main span { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

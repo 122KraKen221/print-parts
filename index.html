@@ -70,7 +70,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=18">
+  <link rel="stylesheet" href="styles.css?v=19">
 </head>
 <body>
   <div class="app">
@@ -113,7 +113,7 @@
         <hr>
         <button type="button" data-menu="change-key">Сменить ключ на этом устройстве</button>
         <button type="button" data-menu="logout">Выйти</button>
-        <p class="menu-hint">Версия 1.8 · модели — галерея с поиском, без материала</p>
+        <p class="menu-hint">Версия 1.9 · фото пластиков и моделей, 2 колонки на телефоне</p>
       </div>
     </header>
 
@@ -381,6 +381,15 @@
             <input id="pl-manufacturer" type="text" maxlength="120" placeholder="Производитель">
             <input id="pl-link" class="wide" type="text" inputmode="url" placeholder="Ссылка на пластик (необязательно)">
             <input id="pl-note" class="wide" type="text" maxlength="1000" placeholder="Заметка (необязательно)">
+            <div class="photo-pick wide">
+              <button class="ghost" id="pl-photo-btn" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.2"/></svg>
+                Фото
+              </button>
+              <button class="ghost" id="pl-photo-url-btn" type="button">По ссылке</button>
+              <input id="pl-photo" type="file" accept="image/*" hidden>
+              <div id="pl-photo-preview" class="photo-preview"></div>
+            </div>
             <div class="archive-form-actions">
               <button class="ghost mic-mini" id="pl-mic" type="button" aria-label="Продиктовать пластик" title="Продиктовать">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -575,11 +584,13 @@
     <option value="PLA"></option><option value="PETG"></option><option value="ABS"></option>
     <option value="ASA"></option><option value="TPU"></option><option value="Nylon"></option>
     <option value="PC"></option><option value="HIPS"></option><option value="PVA"></option>
+    <option value="PLA Silk"></option><option value="PLA Lite"></option>
+    <option value="PLA CF"></option><option value="PETG CF"></option>
     <option value="Смола"></option>
   </datalist>
   <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=18" defer></script>
+  <script src="app.js?v=19" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {

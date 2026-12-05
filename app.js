@@ -81,6 +81,8 @@ const printedTimers = new Map();
 let dictationTarget = "part";
 // Фото формы моделей: data URL или прямая ссылка.
 let modelPhoto = "";
+// Фото формы пластиков: data URL или прямая ссылка.
+let plasticPhoto = "";
 
 /* ── Утилиты ─────────────────────────────────────────────── */
 
@@ -506,7 +508,13 @@ function persistCache() {
     localStorage.setItem(LS_CACHE, JSON.stringify(payload));
   } catch {
     try {
-      const light = { ...payload, parts: state.parts.map((part) => ({ ...part, photo: "" })) };
+      // Кэш не влез в localStorage — убираем тяжёлые фото и пробуем снова.
+      const light = {
+        ...payload,
+        parts: state.parts.map((part) => ({ ...part, photo: "" })),
+        models: state.models.map((model) => ({ ...model, photo: "" })),
+        plastics: state.plastics.map((plastic) => ({ ...plastic, photo: "" })),
+      };
       localStorage.setItem(LS_CACHE, JSON.stringify(light));
     } catch {}
   }
@@ -570,6 +578,12 @@ const CYR = "а-яё";
 const RX = (body) => new RegExp(`(?<![${CYR}a-z])(?:${body})(?![${CYR}a-z])`, "iu");
 
 const MATERIALS = [
+  // Варианты — до базовых PLA/PETG: разбор берёт первое совпадение,
+  // и «пла силк» иначе съедается коротким «пла».
+  ["PLA Silk", RX("pla[- ]?silk|пла[- ]?силк")],
+  ["PLA Lite", RX("pla[- ]?lite|пла[- ]?лайт|плалайт")],
+  ["PLA CF", RX("pla[- ]?cf|пла[- ]?цф")],
+  ["PETG CF", RX("petg[- ]?cf|пэтг[- ]?цф|петг[- ]?цф|пд[- ]?цф")],
   ["PETG", RX("petg|петг|пэтг")],
   ["PLA", RX("pla|пла")],
   ["ABS", RX("abs|абс")],
@@ -1073,9 +1087,15 @@ function renderPlastics() {
     ? list.map((plastic) => {
       const title = [plastic.name, plastic.color].filter(Boolean).join(" · ");
       const meta = [plastic.manufacturer, plastic.note].filter(Boolean).join(" · ");
+      // Фото вместо цветового кружка — так пластик легче узнать в карточке товара.
+      const swatch = plastic.photo
+        ? `<img class="plastic-thumb" src="${esc(plastic.photo)}" alt="" loading="lazy" data-plastic-photo>`
+        : plastic.hasPhoto
+          ? `<button type="button" class="plastic-photo-btn" data-load-plastic-photo title="Показать фото" aria-label="Показать фото"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg></button>`
+          : `<span class="plastic-dot" style="background:${esc(plastic.hex || "#cbd5e1")}"></span>`;
       return `
         <div class="archive-item plastic-item" data-plastic-id="${esc(plastic.id)}">
-          <span class="plastic-dot" style="background:${esc(plastic.hex || "#cbd5e1")}"></span>
+          ${swatch}
           <div class="plastic-main">
             <b>${esc(title)}</b>
             <span>${esc(meta || "без производителя")}</span>
@@ -1093,6 +1113,27 @@ function renderPlastics() {
         </div>`;
     }).join("")
     : `<p class="archive-empty">Пластиков пока нет. Добавьте первый — материал, цвет и цену.</p>`;
+  hydratePlasticPhotos();
+}
+
+// Фото пластиков хранятся в базе кусками — подтягиваем лениво, как у моделей.
+let plasticPhotosLoading = false;
+
+async function hydratePlasticPhotos() {
+  if (plasticPhotosLoading) return;
+  const pending = state.plastics.filter((plastic) => plastic.hasPhoto && !plastic.photo);
+  if (!pending.length) return;
+  plasticPhotosLoading = true;
+  try {
+    for (const plastic of pending) {
+      const photo = await loadPlasticPhoto(plastic.id);
+      if (photo) plastic.photo = photo;
+      else plastic.hasPhoto = false;
+    }
+  } finally {
+    plasticPhotosLoading = false;
+  }
+  renderPlastics();
 }
 
 /* ── Работа с формой добавления ──────────────────────────── */
@@ -1297,9 +1338,7 @@ function resetAddForm() {
   els.fNote.value = "";
   if (els.fWeight) els.fWeight.value = "";
   if (els.fPrint) els.fPrint.value = "";
-  els.fPhoto.value = "";
-  els.photoPreview.innerHTML = "";
-  state.pendingPhoto = "";
+  setPendingPhoto("");
   els.preview.innerHTML = "";
   els.preview.hidden = true;
   for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fWeight, els.fPrint]) {
@@ -1348,8 +1387,7 @@ async function pickPhoto(file, target) {
   try {
     const data = await compressImage(file);
     if (target === "add") {
-      state.pendingPhoto = data;
-      els.photoPreview.innerHTML = `<img src="${data}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
+      setPendingPhoto(data);
     } else {
       state.editPhoto = data;
       renderEditPhoto();
@@ -1357,6 +1395,25 @@ async function pickPhoto(file, target) {
   } catch (error) {
     toast(error.message || "Не удалось обработать фото", true);
   }
+}
+
+/* ── Фото по прямой ссылке ───────────────────────────────── */
+
+// «По ссылке»: https://… кладём в pendingPhoto / editPhoto как есть —
+// сервер хранит ссылку целиком, побитовая загрузка не нужна.
+function pickPhotoByUrl(target) {
+  const url = prompt("Вставьте ссылку на картинку (https://…)");
+  const clean = String(url || "").trim();
+  if (!clean) return;
+  if (!/^https?:\/\//i.test(clean)) { toast("Нужна ссылка, начинающаяся с http", true); return; }
+  if (target === "edit") {
+    state.editPhoto = clean;
+    renderEditPhoto();
+  } else {
+    state.pendingPhoto = clean;
+    els.photoPreview.innerHTML = `<img src="${clean}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`;
+  }
+  toast("Фото добавлено по ссылке");
 }
 
 /* ── Статусы и редактирование ────────────────────────────── */
@@ -2266,12 +2323,21 @@ async function createQuickOrder(title) {
   }
 }
 
+function renderPlasticPhotoPreview() {
+  if (!els.plPhotoPreview) return;
+  els.plPhotoPreview.innerHTML = plasticPhoto
+    ? `<img src="${esc(plasticPhoto)}" alt="Фото пластика"><button type="button" class="remove-photo ghost" data-remove-pl-photo>Удалить</button>`
+    : "";
+}
+
 function resetPlasticForm() {
   state.editingPlasticId = null;
+  plasticPhoto = "";
   if (!els.plasticForm) return;
   els.plasticForm.reset();
   els.plHex.value = "#f97316";
   els.plPrice.value = "";
+  renderPlasticPhotoPreview();
   els.plCancel.hidden = true;
   els.plSubmit.textContent = "Добавить пластик";
 }
@@ -2287,9 +2353,60 @@ function startEditPlastic(id) {
   els.plManufacturer.value = plastic.manufacturer || "";
   els.plLink.value = plastic.link || "";
   els.plNote.value = plastic.note || "";
+  plasticPhoto = plastic.photo || "";
+  if (!plasticPhoto && plastic.hasPhoto) {
+    // Фото хранится кусками — подтянем его для карточки редактирования.
+    loadPlasticPhoto(id).then((photo) => {
+      if (state.editingPlasticId === id && photo) { plasticPhoto = photo; renderPlasticPhotoPreview(); }
+    });
+  }
+  renderPlasticPhotoPreview();
   els.plCancel.hidden = false;
   els.plSubmit.textContent = "Сохранить";
   els.plName.focus();
+}
+
+async function loadPlasticPhoto(id) {
+  try {
+    let offset = 0;
+    let total = null;
+    const pieces = [];
+    while (total === null || offset < total) {
+      const data = await api(
+        "/plastics/" + encodeURIComponent(id) + "/photo?offset=" + offset + "&length=" + PHOTO_CHUNK,
+        { timeout: 30000, retries: 2 }
+      );
+      // Совместимость со старой версией сервера, которая отдавала фото целиком.
+      if (data.chunk === undefined && typeof data.photo === "string") return data.photo;
+      const chunk = typeof data.chunk === "string" ? data.chunk : "";
+      if (!chunk) break;
+      pieces.push(chunk);
+      offset += chunk.length;
+      if (typeof data.total === "number") total = data.total;
+      if (data.done || !chunk) break;
+    }
+    return pieces.join("");
+  } catch {
+    return "";
+  }
+}
+
+async function uploadPlasticPhoto(plasticId, dataUrl) {
+  // Фото по прямой ссылке уже сохранено в базе вместе с пластиком.
+  if (/^https?:\/\//i.test(dataUrl)) return true;
+  const deadline = Date.now() + 90000;
+  for (let offset = 0; offset < dataUrl.length; offset += PHOTO_CHUNK) {
+    if (Date.now() > deadline) throw new Error("Фото не загрузилось вовремя");
+    const chunk = dataUrl.slice(offset, offset + PHOTO_CHUNK);
+    const final = offset + PHOTO_CHUNK >= dataUrl.length;
+    await api("/plastics/" + encodeURIComponent(plasticId) + "/photo", {
+      method: "PATCH",
+      retries: 1,
+      timeout: 15000,
+      body: JSON.stringify({ offset, chunk, final }),
+    });
+  }
+  return true;
 }
 
 async function savePlastic(event) {
@@ -2306,6 +2423,9 @@ async function savePlastic(event) {
     link: els.plLink.value.trim(),
     note: els.plNote.value.trim(),
   };
+  // Фото-ссылка уходит вместе с пластиком, data URL — после сохранения по кускам.
+  if (plasticPhoto && /^https?:\/\//i.test(plasticPhoto)) payload.photo = plasticPhoto;
+
   const id = state.editingPlasticId;
   setSync("saving");
   try {
@@ -2314,7 +2434,16 @@ async function savePlastic(event) {
       body: JSON.stringify(payload),
     });
     if (data && data.plastic) {
-      upsertPlastic(data.plastic);
+      const plastic = data.plastic;
+      if (plasticPhoto && !/^https?:\/\//i.test(plasticPhoto)) {
+        // data URL: показываем сразу, грузим по кускам в фоне.
+        plastic.photo = plasticPhoto;
+        plastic.hasPhoto = true;
+        uploadPlasticPhoto(plastic.id, plasticPhoto)
+          .then(() => { persistCache(); renderPlastics(); toast("Фото пластика загружено"); })
+          .catch(() => toast("Фото пластика не загрузилось", true));
+      }
+      upsertPlastic(plastic);
       if (payload.color) rememberColor(payload.color);
       persistCache();
       renderPlastics();
@@ -2490,9 +2619,36 @@ function useModelInAddForm(model) {
   if (els.fWeight) els.fWeight.value = clampWeight(model.weight) > 0 ? String(clampWeight(model.weight)) : "";
   if (els.fPrint) els.fPrint.value = clampPrintMin(model.printMin) > 0 ? String(clampPrintMin(model.printMin)) : "";
   if (els.fOrder) els.fOrder.value = "";
+  // Фото модели переезжает в карточку новой детали.
+  attachModelPhotoToPart(model);
   switchTab("parts");
   els.quickInput.focus();
   toast("Модель «" + model.name + "» — заполните количество и добавьте");
+}
+
+// Кладём фото модели в форму добавления: ссылка или data URL уходят с деталью,
+// несобранное фото (hasPhoto) сначала подтянем по кускам.
+function attachModelPhotoToPart(model) {
+  if (model.photo) {
+    setPendingPhoto(model.photo);
+    return;
+  }
+  setPendingPhoto("");
+  if (!model.hasPhoto) return;
+  loadModelPhoto(model.id).then((photo) => {
+    // Пользователь мог уже добавить деталь или выбрать своё фото — не мешаем.
+    if (photo && !state.pendingPhoto && els.quickInput.value.trim() === model.name) {
+      setPendingPhoto(photo);
+    }
+  });
+}
+
+function setPendingPhoto(data) {
+  state.pendingPhoto = data;
+  els.fPhoto.value = "";
+  els.photoPreview.innerHTML = data
+    ? `<img src="${esc(data)}" alt="Фото детали"><button type="button" class="remove-photo ghost" data-remove-photo>Удалить</button>`
+    : "";
 }
 
 async function removeArchiveItem(kind, id) {
@@ -3140,8 +3296,7 @@ function bind() {
   });
   els.photoPreview.addEventListener("click", (event) => {
     if (event.target.closest("[data-remove-photo]")) {
-      state.pendingPhoto = "";
-      els.photoPreview.innerHTML = "";
+      setPendingPhoto("");
     }
   });
 
@@ -3279,9 +3434,20 @@ function bind() {
       createQuickOrder(title.trim());
     });
   }
+  if (els.plasticForm) els.plasticForm.addEventListener("submit", savePlastic);
   if (els.plCancel) els.plCancel.addEventListener("click", resetPlasticForm);
   if (els.plasticsList) {
     els.plasticsList.addEventListener("click", (event) => {
+      const image = event.target.closest("img[data-plastic-photo]");
+      if (image) { openLightbox(image.src); return; }
+      if (event.target.closest("[data-load-plastic-photo]")) {
+        const row = event.target.closest("[data-plastic-id]");
+        const plastic = row && state.plastics.find((item) => item.id === row.dataset.plasticId);
+        if (plastic) loadPlasticPhoto(plastic.id).then((photo) => {
+          if (photo) { plastic.photo = photo; renderPlastics(); } else plastic.hasPhoto = false;
+        });
+        return;
+      }
       const row = event.target.closest("[data-plastic-id]");
       if (!row) return;
       if (event.target.closest("[data-plastic-edit]")) { startEditPlastic(row.dataset.plasticId); return; }
@@ -3410,6 +3576,42 @@ function bind() {
       if (event.target.closest("[data-remove-m-photo]")) {
         modelPhoto = "";
         renderModelPhotoPreview();
+      }
+    });
+  }
+
+  // Фото пластика: файл или ссылка — как у моделей.
+  if (els.plPhotoBtn) els.plPhotoBtn.addEventListener("click", () => els.plPhotoInput.click());
+  if (els.plPhotoInput) {
+    els.plPhotoInput.addEventListener("change", async (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      if (!file.type.startsWith("image/")) { toast("Выберите изображение", true); return; }
+      try {
+        plasticPhoto = await compressImage(file);
+        renderPlasticPhotoPreview();
+      } catch (error) {
+        toast(error.message, true);
+      }
+      event.target.value = "";
+    });
+  }
+  if (els.plPhotoUrlBtn) {
+    els.plPhotoUrlBtn.addEventListener("click", () => {
+      const url = prompt("Вставьте ссылку на картинку (https://…)");
+      const clean = String(url || "").trim();
+      if (!clean) return;
+      if (!/^https?:\/\//i.test(clean)) { toast("Нужна ссылка, начинающаяся с http", true); return; }
+      plasticPhoto = clean;
+      renderPlasticPhotoPreview();
+      toast("Фото добавлено по ссылке");
+    });
+  }
+  if (els.plPhotoPreview) {
+    els.plPhotoPreview.addEventListener("click", (event) => {
+      if (event.target.closest("[data-remove-pl-photo]")) {
+        plasticPhoto = "";
+        renderPlasticPhotoPreview();
       }
     });
   }
@@ -3573,6 +3775,10 @@ function init() {
     plManufacturer: $("#pl-manufacturer"),
     plLink: $("#pl-link"),
     plNote: $("#pl-note"),
+    plPhotoBtn: $("#pl-photo-btn"),
+    plPhotoUrlBtn: $("#pl-photo-url-btn"),
+    plPhotoInput: $("#pl-photo"),
+    plPhotoPreview: $("#pl-photo-preview"),
     plCancel: $("#pl-cancel"),
     plSubmit: $("#pl-submit"),
     plasticsList: $("#plastics-list"),
