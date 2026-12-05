@@ -209,6 +209,38 @@ function findPlastic(name, color) {
   ) || null;
 }
 
+// Сравниваем наборы слов: «PLA» подходит к «PLA Silk», а «PLA Silk» — нет,
+// если в пластике записано только «PLA». Точные совпадения проверяются отдельно.
+function plasticWordsMatch(value, query) {
+  if (!query) return true;
+  if (!value) return false;
+  const values = value.split(" ").filter(Boolean);
+  const wanted = query.split(" ").filter(Boolean);
+  const includesAll = (haystack, needles) => needles.every((word) => haystack.includes(word));
+  return includesAll(values, wanted) || includesAll(wanted, values);
+}
+
+// Кандидаты на пластик из того, что удалось разобрать в диктовке.
+function plasticCandidates(material, color) {
+  const materialKey = normalizeKey(material);
+  const colorKey = normalizeKey(color);
+  if (!materialKey && !colorKey) return [];
+
+  const list = state.plastics.filter((plastic) =>
+    (!materialKey || plasticWordsMatch(normalizeKey(plastic.name), materialKey)) &&
+    (!colorKey || plasticWordsMatch(normalizeKey(plastic.color), colorKey))
+  );
+  if (list.length <= 1) return list;
+
+  // Если есть точное совпадение, оно важнее частичного: «пла» не должно
+  // спорить с «PLA Silk».
+  const exact = list.filter((plastic) =>
+    (!materialKey || normalizeKey(plastic.name) === materialKey) &&
+    (!colorKey || normalizeKey(plastic.color) === colorKey)
+  );
+  return exact.length ? exact : list;
+}
+
 function normalizeKey(value) {
   return String(value || "")
     .toLowerCase()
@@ -537,7 +569,7 @@ function restoreCache() {
       if (Array.isArray(data.colors)) state.colors = data.colors;
       if (Array.isArray(data.orders)) state.orders = data.orders;
       if (Array.isArray(data.plastics)) state.plastics = data.plastics;
-      if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary;
+      if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
       if (data.savedAt) state.lastSync = new Date(data.savedAt);
       render();
       renderArchive();
@@ -563,7 +595,7 @@ async function refresh({ quiet = false } = {}) {
     if (Array.isArray(data.colors)) state.colors = data.colors;
     if (Array.isArray(data.orders)) state.orders = data.orders;
     if (Array.isArray(data.plastics)) state.plastics = data.plastics;
-    if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary;
+    if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
     state.lastSync = new Date();
     lastAutoRefresh = Date.now();
     persistCache();
@@ -1241,75 +1273,104 @@ async function hydratePlasticPhotos() {
   renderPlastics();
 }
 
+// Старые записи словаря хранили одно поле word — приводим их к паре.
+function normalizeDictionaryItem(item) {
+  const heard = String(item && (item.heard || item.word) || "").trim();
+  const written = String(item && (item.written || item.word) || "").trim();
+  return { id: item.id, heard, written, createdAt: item.createdAt };
+}
+
+function dictionaryRuleRx(heard) {
+  const words = String(heard || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[её]/gi, "[её]"));
+  if (!words.length) return null;
+  return new RegExp(`(?<![${CYR}a-z0-9])${words.join("\\s+")}(?![${CYR}a-z0-9])`, "giu");
+}
+
+// Заменяем то, что услышал распознаватель, на то, что записал пользователь.
+// Длинные фразы идут первыми, чтобы «пла силк» не съелось коротким «пла».
+function applyDictionaryRules(text) {
+  let result = String(text || "");
+  const rules = [...state.dictionary]
+    .filter((rule) => rule.heard && rule.written)
+    .sort((a, b) => String(b.heard).length - String(a.heard).length);
+  for (const rule of rules) {
+    const rx = dictionaryRuleRx(rule.heard);
+    if (!rx) continue;
+    result = result.replace(rx, () => rule.written);
+  }
+  return result;
+}
+
 function upsertDictionary(item) {
   if (!item || !item.id) return;
+  const key = normalizeKey(item.heard);
   const index = state.dictionary.findIndex(
-    (entry) => entry.id === item.id || normalizeKey(entry.word) === normalizeKey(item.word)
+    (entry) => entry.id === item.id || (key && normalizeKey(entry.heard) === key)
   );
   if (index >= 0) state.dictionary[index] = { ...state.dictionary[index], ...item };
   else state.dictionary.push(item);
 }
 
+function dictionaryLabel(item) {
+  return String(item.heard) + " → " + String(item.written);
+}
+
 function renderDictionary() {
   if (!els.dictionaryList) return;
-  const list = [...state.dictionary].sort((a, b) => String(a.word).localeCompare(String(b.word), "ru"));
-  els.dictionaryList.innerHTML = list.length
-    ? list.map((item) => `
-        <span class="dictionary-item" data-dictionary-id="${esc(item.id)}">
-          <span>${esc(item.word)}</span>
-          <button type="button" class="dict-remove" data-dictionary-delete aria-label="Удалить ${esc(item.word)}">×</button>
-        </span>`).join("")
-    : `<p class="archive-empty">Словарь пуст. Добавьте название детали или материал, который распознаватель должен узнавать.</p>`;
+  const list = [...state.dictionary].sort((a, b) => String(a.heard).localeCompare(String(b.heard), "ru"));
+  if (!list.length) {
+    els.dictionaryList.innerHTML = `<p class="archive-empty">Словарь пуст. Добавьте пару: что слышит распознаватель и что нужно записать.</p>`;
+    return;
+  }
+  els.dictionaryList.innerHTML =
+    `<div class="dictionary-row dictionary-row-head" aria-hidden="true">
+       <span>Как слышит</span><span></span><span>Как писать</span><span></span>
+     </div>` +
+    list.map((item) => `
+      <div class="dictionary-row" data-dictionary-id="${esc(item.id)}">
+        <span class="dictionary-heard">${esc(item.heard)}</span>
+        <span class="dictionary-arrow" aria-hidden="true">→</span>
+        <span class="dictionary-written">${esc(item.written)}</span>
+        <button type="button" class="dict-remove" data-dictionary-delete aria-label="Удалить ${esc(dictionaryLabel(item))}">×</button>
+      </div>`).join("");
 }
 
-async function addDictionaryWords(event) {
+async function addDictionaryRule(event) {
   event.preventDefault();
-  const raw = els.dWord.value.trim();
-  if (!raw) return;
-
-  const words = [];
-  const seen = new Set();
-  for (const piece of raw.split(/[,;\n]+/)) {
-    const word = piece.replace(/\s+/g, " ").trim().slice(0, 80);
-    const key = normalizeKey(word);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    words.push(word);
-  }
-  if (!words.length) { els.dWord.focus(); return; }
+  const heard = els.dHeard.value.replace(/\s+/g, " ").trim();
+  const written = els.dWritten.value.replace(/\s+/g, " ").trim();
+  if (!heard) { els.dHeard.focus(); return; }
+  if (!written) { els.dWritten.focus(); return; }
 
   setSync("saving");
-  let added = 0;
-  let failed = 0;
   try {
-    for (const word of words) {
-      try {
-        const data = await api("/dictionary", { method: "POST", body: JSON.stringify({ word }) });
-        if (data && data.word) {
-          upsertDictionary(data.word);
-          added += 1;
-        }
-      } catch (error) {
-        if (error.status === 401) { showLogin(); break; }
-        failed += 1;
-      }
-    }
-    if (added) {
+    const data = await api("/dictionary", {
+      method: "POST",
+      body: JSON.stringify({ heard, written }),
+    });
+    if (data && data.rule) {
+      upsertDictionary(data.rule);
       persistCache();
-      els.dWord.value = "";
+      renderDictionary();
+      renderTabs();
+      els.dHeard.value = "";
+      els.dWritten.value = "";
+      toast(data.updated ? "Правило обновлено" : "Правило добавлено");
     }
-    renderDictionary();
-    renderTabs();
-    if (added === 1) toast("Слово добавлено");
-    else if (added > 1) toast("Добавлено слов: " + added);
-    else if (failed) toast("Не удалось добавить слово", true);
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    else toast(error.message, true);
   } finally {
     setSync("ok");
-    els.dWord.focus();
+    els.dHeard.focus();
   }
 }
 
-async function removeDictionaryWord(id) {
+async function removeDictionaryRule(id) {
   const item = state.dictionary.find((entry) => entry.id === id);
   if (!item) return;
   setSync("saving");
@@ -1319,7 +1380,7 @@ async function removeDictionaryWord(id) {
     persistCache();
     renderDictionary();
     renderTabs();
-    toast("Слово удалено");
+    toast("Правило удалено");
   } catch (error) {
     if (error.status === 401) showLogin();
     else toast(error.message, true);
@@ -1330,29 +1391,59 @@ async function removeDictionaryWord(id) {
 
 /* ── Работа с формой добавления ──────────────────────────── */
 
+let plasticChoiceSig = "";
+
+function renderPlasticChoice(candidates) {
+  if (!els.plasticChoice) return;
+  const list = candidates || [];
+  if (!list.length) {
+    if (!els.plasticChoice.hidden) {
+      els.plasticChoice.hidden = true;
+      els.plasticChoice.innerHTML = "";
+    }
+    plasticChoiceSig = "";
+    return;
+  }
+
+  const sig = list.map((plastic) => plastic.id).join("|");
+  if (sig === plasticChoiceSig && !els.plasticChoice.hidden) return;
+  plasticChoiceSig = sig;
+  els.plasticChoice.hidden = false;
+  els.plasticChoice.innerHTML =
+    `<span class="plastic-choice-label">Какой пластик?</span>` +
+    list.map((plastic) => `
+      <button type="button" class="plastic-choice-item" data-plastic-choice="${esc(plastic.id)}">
+        <b>${esc(plastic.name)}</b>
+        ${plastic.color ? `<span>${esc(plastic.color)}</span>` : ""}
+        ${plastic.manufacturer ? `<em>${esc(plastic.manufacturer)}</em>` : ""}
+      </button>`).join("");
+}
+
+// Если из диктовки понятен материал и/или цвет, подставляем единственный
+// подходящий пластик. Если подходящих несколько — показываем выбор.
+function applyPlasticSuggestion(parsed) {
+  if (!els.plasticChoice || !els.fMaterial || !els.fColor) return;
+  const autoMaterial = els.fMaterial.dataset.auto !== "0";
+  const autoColor = els.fColor.dataset.auto !== "0";
+  if (!autoMaterial || !autoColor) {
+    renderPlasticChoice([]);
+    return;
+  }
+
+  const candidates = plasticCandidates(parsed.material, parsed.color);
+  if (candidates.length === 1) {
+    const plastic = candidates[0];
+    els.fMaterial.value = plastic.name || parsed.material;
+    els.fColor.value = plastic.color || parsed.color;
+    renderPlasticChoice([]);
+    return;
+  }
+  renderPlasticChoice(candidates.length > 1 ? candidates : []);
+}
+
 function syncParsedFields() {
   const raw = els.quickInput.value;
   const parsed = parsePhrase(raw);
-
-  const chips = [];
-  if (parsed.modelName) chips.push(parsed.modelName);
-  if (parsed.qty > 1) chips.push(parsed.qty + " шт");
-  if (parsed.material) chips.push(parsed.material);
-  if (parsed.color) chips.push(parsed.color);
-  if (parsed.weight > 0) chips.push(fmtWeight(parsed.weight));
-  if (parsed.printMin > 0) chips.push(fmtPrintMin(parsed.printMin));
-  if (parsed.price > 0) {
-    const total = parsed.price * parsed.qty;
-    chips.push(
-      parsed.qty > 1
-        ? parsed.qty + " × " + fmtMoney(parsed.price) + " = " + fmtMoney(total)
-        : fmtMoney(parsed.price) + " за шт"
-    );
-  }
-  if (parsed.priority !== "normal") chips.push(PRIORITY[parsed.priority].label);
-
-  els.preview.innerHTML = chips.map((chip) => `<span class="chip">${esc(chip)}</span>`).join("");
-  els.preview.hidden = chips.length === 0;
 
   if (els.fQty.dataset.auto !== "0") els.fQty.value = parsed.qty;
   if (els.fPrice && els.fPrice.dataset.auto !== "0") {
@@ -1368,6 +1459,30 @@ function syncParsedFields() {
   if (els.fPrint && els.fPrint.dataset.auto !== "0") {
     els.fPrint.value = parsed.printMin > 0 ? String(parsed.printMin) : "";
   }
+
+  applyPlasticSuggestion(parsed);
+
+  const chips = [];
+  if (parsed.modelName) chips.push(parsed.modelName);
+  if (parsed.qty > 1) chips.push(parsed.qty + " шт");
+  const materialValue = els.fMaterial.value.trim();
+  const colorValue = els.fColor.value.trim();
+  if (materialValue) chips.push(materialValue);
+  if (colorValue) chips.push(colorValue);
+  if (parsed.weight > 0) chips.push(fmtWeight(parsed.weight));
+  if (parsed.printMin > 0) chips.push(fmtPrintMin(parsed.printMin));
+  if (parsed.price > 0) {
+    const total = parsed.price * parsed.qty;
+    chips.push(
+      parsed.qty > 1
+        ? parsed.qty + " × " + fmtMoney(parsed.price) + " = " + fmtMoney(total)
+        : fmtMoney(parsed.price) + " за шт"
+    );
+  }
+  if (parsed.priority !== "normal") chips.push(PRIORITY[parsed.priority].label);
+
+  els.preview.innerHTML = chips.map((chip) => `<span class="chip">${esc(chip)}</span>`).join("");
+  els.preview.hidden = chips.length === 0;
 
   // Фото модели из архива переезжает в карточку детали: если в поле узнана
   // модель с фото — показываем его, если модель сменилась/стёрлась — убираем.
@@ -1557,6 +1672,7 @@ function resetAddForm() {
   setPendingPhoto("");
   els.preview.innerHTML = "";
   els.preview.hidden = true;
+  renderPlasticChoice([]);
   for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fWeight, els.fPrint]) {
     if (field) field.dataset.auto = "1";
   }
@@ -2103,7 +2219,7 @@ async function submitLogin(event) {
     if (Array.isArray(data.colors)) state.colors = data.colors;
     if (Array.isArray(data.orders)) state.orders = data.orders;
     if (Array.isArray(data.plastics)) state.plastics = data.plastics;
-    if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary;
+    if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
     state.lastSync = new Date();
     persistCache();
     hideLogin();
@@ -3149,9 +3265,10 @@ async function finishRecording() {
     const base64 = await blobToBase64(blob);
     const text = await uploadAndTranscribe(base64, mime);
     if (text) {
-      input.value = text;
-      applyDictatedText(text);
-      toast("Распознано: " + text);
+      const corrected = applyDictionaryRules(text);
+      input.value = corrected;
+      applyDictatedText(corrected);
+      toast("Распознано: " + corrected);
       vibrate(12);
     } else {
       toast("Речь не распознана — попробуйте ещё раз", true);
@@ -3195,8 +3312,9 @@ function startWebSpeech() {
         transcript += event.results[i][0].transcript;
       }
       if (transcript.trim()) {
-        input.value = transcript.trim();
-        applyDictatedText(transcript.trim());
+        const corrected = applyDictionaryRules(transcript.trim());
+        input.value = corrected;
+        applyDictatedText(corrected);
       }
     };
 
@@ -3454,7 +3572,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "11";
+const SW_VERSION = "12";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
@@ -3481,10 +3599,33 @@ async function registerServiceWorker() {
 /* ── События ─────────────────────────────────────────────── */
 
 function bind() {
-  els.quickInput.addEventListener("input", syncParsedFields);
+  els.quickInput.addEventListener("input", () => {
+    // Пустое поле — начало новой диктовки: снова разрешаем автоподстановку.
+    if (!els.quickInput.value.trim()) {
+      els.fMaterial.dataset.auto = "1";
+      els.fColor.dataset.auto = "1";
+    }
+    syncParsedFields();
+  });
   els.quickInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); addPart(); }
   });
+
+  if (els.plasticChoice) {
+    els.plasticChoice.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-plastic-choice]");
+      if (!button) return;
+      const plastic = state.plastics.find((item) => item.id === button.dataset.plasticChoice);
+      if (!plastic) return;
+      els.fMaterial.value = plastic.name || "";
+      els.fColor.value = plastic.color || "";
+      // Это уже выбор пользователя: при следующем вводе не переспрашиваем.
+      els.fMaterial.dataset.auto = "0";
+      els.fColor.dataset.auto = "0";
+      syncParsedFields();
+      toast("Пластик: " + [plastic.name, plastic.color].filter(Boolean).join(" · "));
+    });
+  }
   if (els.micBtn) els.micBtn.addEventListener("click", () => { dictationTarget = "part"; toggleMic(); });
   els.addBtn.addEventListener("click", addPart);
 
@@ -3677,13 +3818,13 @@ function bind() {
     });
   }
 
-  if (els.dictionaryForm) els.dictionaryForm.addEventListener("submit", addDictionaryWords);
+  if (els.dictionaryForm) els.dictionaryForm.addEventListener("submit", addDictionaryRule);
   if (els.dictionaryList) {
     els.dictionaryList.addEventListener("click", (event) => {
       const button = event.target.closest("[data-dictionary-delete]");
       if (!button) return;
       const item = button.closest("[data-dictionary-id]");
-      if (item) removeDictionaryWord(item.dataset.dictionaryId);
+      if (item) removeDictionaryRule(item.dataset.dictionaryId);
     });
   }
 
@@ -3927,6 +4068,7 @@ function init() {
     detailsToggle: $("#details-toggle"),
     details: $("#details"),
     preview: $("#parse-preview"),
+    plasticChoice: $("#plastic-choice"),
     fQty: $("#f-qty"),
     fPrice: $("#f-price"),
     fMaterial: $("#f-material"),
@@ -3986,7 +4128,8 @@ function init() {
     tabBadgePlastics: $("#tab-badge-plastics"),
     tabBadgeDictionary: $("#tab-badge-dictionary"),
     dictionaryForm: $("#dictionary-form"),
-    dWord: $("#d-word"),
+    dHeard: $("#d-heard"),
+    dWritten: $("#d-written"),
     dictionaryList: $("#dictionary-list"),
     orderForm: $("#order-form"),
     oTitle: $("#o-title"),
