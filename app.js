@@ -1287,7 +1287,8 @@ function dictionaryRuleRx(heard) {
     .filter(Boolean)
     .map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[её]/gi, "[её]"));
   if (!words.length) return null;
-  return new RegExp(`(?<![${CYR}a-z0-9])${words.join("\\s+")}(?![${CYR}a-z0-9])`, "giu");
+  // Без lookbehind: его нет в Safari до 16.4, а приложение должно работать на старых iPhone.
+  return new RegExp(`(^|[^${CYR}a-z0-9])${words.join("\\s+")}(?![${CYR}a-z0-9])`, "giu");
 }
 
 // Заменяем то, что услышал распознаватель, на то, что записал пользователь.
@@ -1300,7 +1301,7 @@ function applyDictionaryRules(text) {
   for (const rule of rules) {
     const rx = dictionaryRuleRx(rule.heard);
     if (!rx) continue;
-    result = result.replace(rx, () => rule.written);
+    result = result.replace(rx, (match, prefix) => prefix + rule.written);
   }
   return result;
 }
