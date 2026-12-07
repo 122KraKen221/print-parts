@@ -2417,17 +2417,17 @@ function upsertModel(model) {
   sortArchive();
 }
 
-// Модель — шаблон для деталей с тем же названием. Ссылка модели исправляет
-// ошибочную ссылку в деталях, а пустые цена, вес, время и фото заполняются
-// из модели. Заполненные вручную значения детали не перетираем: сервер
-// обновляет их только когда поле модели действительно изменили.
+// Модель — шаблон для деталей с тем же названием. Пустые ссылка, цена,
+// вес, время и фото детали заполняются из модели. Свои значения детали не
+// трогаем: сервер переписывает данные деталей только когда поле модели
+// действительно сохранили в карточке.
 function applyModelToParts(model) {
   if (!model || !model.name) return false;
   const key = normalizeKey(model.name);
   let changed = false;
   for (const part of state.parts) {
     if (normalizeKey(part.name) !== key) continue;
-    if (model.link && part.link !== model.link) {
+    if (model.link && !part.link) {
       part.link = model.link;
       changed = true;
     }
@@ -3656,7 +3656,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "15";
+const SW_VERSION = "16";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
