@@ -571,6 +571,7 @@ function restoreCache() {
       if (Array.isArray(data.plastics)) state.plastics = data.plastics;
       if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
       if (data.savedAt) state.lastSync = new Date(data.savedAt);
+      applyModelsToParts();
       render();
       renderArchive();
       renderDatalists();
@@ -596,6 +597,7 @@ async function refresh({ quiet = false } = {}) {
     if (Array.isArray(data.orders)) state.orders = data.orders;
     if (Array.isArray(data.plastics)) state.plastics = data.plastics;
     if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
+    applyModelsToParts();
     state.lastSync = new Date();
     lastAutoRefresh = Date.now();
     persistCache();
@@ -1487,7 +1489,7 @@ function syncParsedFields() {
   if (els.fMaterial.dataset.auto !== "0") els.fMaterial.value = parsed.material;
   if (els.fColor.dataset.auto !== "0") els.fColor.value = parsed.color;
   if (els.fPriority.dataset.auto !== "0") els.fPriority.value = parsed.priority;
-  if (els.fLink && parsed.link && !els.fLink.value.trim()) els.fLink.value = parsed.link;
+  if (els.fLink && els.fLink.dataset.auto !== "0") els.fLink.value = parsed.link || "";
   if (els.fWeight && els.fWeight.dataset.auto !== "0") {
     els.fWeight.value = parsed.weight > 0 ? String(parsed.weight) : "";
   }
@@ -1548,41 +1550,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// После добавления детали пополняем архивы: модель с таким названием и
-// пластик с такой парой «материал + цвет» создаются, если их ещё нет.
+// После добавления детали пополняем пластики: пара «материал + цвет»
+// создаётся, если её ещё нет. Модель с таким названием сервер создаёт сам
+// вместе с деталью, поэтому здесь её не дублируем.
 async function syncPartArchives(part) {
   if (!state.key) return;
   const tasks = [];
-
-  const modelExists = state.models.some(
-    (model) => normalizeKey(model.name) === normalizeKey(part.name)
-  );
-  if (!modelExists && part.name) {
-    tasks.push(
-      api("/models", {
-        method: "POST",
-        body: JSON.stringify({
-          name: part.name,
-          price: part.price,
-          link: part.link,
-          weight: part.weight,
-          printMin: part.printMin,
-          // Фото-модель можно унести только ссылкой — data URL остаётся в детали.
-          ...(part.photo && /^https?:\/\//i.test(part.photo) ? { photo: part.photo } : {}),
-        }),
-      })
-        .then((data) => {
-          if (!data || !data.model) return;
-          upsertModel(data.model);
-          sortArchive();
-          persistCache();
-          renderArchive();
-          renderTabs();
-          renderDatalists();
-        })
-        .catch(() => {})
-    );
-  }
 
   const plasticExists = Boolean(findPlastic(part.material, part.color));
   if (!plasticExists && part.material) {
@@ -1677,6 +1650,8 @@ async function addPart() {
     persistCache();
     resetAddForm();
     render();
+    // Сервер уже создал одноимённую модель — обновляем счётчик и архив.
+    void refresh({ quiet: true });
     setSync("ok");
     toast("Добавлено: " + payload.name + (photo ? " (фото загружается)" : ""));
     vibrate(12);
@@ -1708,7 +1683,7 @@ function resetAddForm() {
   els.preview.innerHTML = "";
   els.preview.hidden = true;
   renderPlasticChoice([]);
-  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fWeight, els.fPrint]) {
+  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fLink, els.fWeight, els.fPrint]) {
     if (field) field.dataset.auto = "1";
   }
 }
@@ -2255,6 +2230,7 @@ async function submitLogin(event) {
     if (Array.isArray(data.orders)) state.orders = data.orders;
     if (Array.isArray(data.plastics)) state.plastics = data.plastics;
     if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
+    applyModelsToParts();
     state.lastSync = new Date();
     persistCache();
     hideLogin();
@@ -2439,6 +2415,55 @@ function upsertModel(model) {
   if (index >= 0) state.models[index] = model;
   else state.models.push(model);
   sortArchive();
+}
+
+// Модель — шаблон для деталей с тем же названием. Ссылка модели исправляет
+// ошибочную ссылку в деталях, а пустые цена, вес, время и фото заполняются
+// из модели. Заполненные вручную значения детали не перетираем: сервер
+// обновляет их только когда поле модели действительно изменили.
+function applyModelToParts(model) {
+  if (!model || !model.name) return false;
+  const key = normalizeKey(model.name);
+  let changed = false;
+  for (const part of state.parts) {
+    if (normalizeKey(part.name) !== key) continue;
+    if (model.link && part.link !== model.link) {
+      part.link = model.link;
+      changed = true;
+    }
+    const price = clampPrice(model.price);
+    if (price > 0 && !(clampPrice(part.price) > 0)) {
+      part.price = price;
+      changed = true;
+    }
+    const weight = clampWeight(model.weight);
+    if (weight > 0 && !(clampWeight(part.weight) > 0)) {
+      part.weight = weight;
+      changed = true;
+    }
+    const printMin = clampPrintMin(model.printMin);
+    if (printMin > 0 && !(clampPrintMin(part.printMin) > 0)) {
+      part.printMin = printMin;
+      changed = true;
+    }
+    if (model.photo && !part.photo) {
+      part.photo = model.photo;
+      part.hasPhoto = true;
+      changed = true;
+    } else if (model.hasPhoto && !part.hasPhoto) {
+      part.hasPhoto = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function applyModelsToParts() {
+  let changed = false;
+  for (const model of state.models) {
+    if (applyModelToParts(model)) changed = true;
+  }
+  return changed;
 }
 
 function upsertColor(color) {
@@ -2970,19 +2995,26 @@ async function saveModel(event) {
     if (data && data.model) {
       const model = data.model;
       upsertModel(model);
+      applyModelToParts(model);
       if (modelPhoto && !/^https?:\/\//i.test(modelPhoto)) {
         model.photo = modelPhoto;
         model.hasPhoto = true;
         uploadModelPhoto(model.id, modelPhoto)
-          .then(() => { persistCache(); renderArchive(); toast("Фото модели загружено"); })
+          .then(() => {
+            persistCache();
+            render();
+            // Сервер уже разложил фото по одноимённым деталям — забираем их.
+            refresh({ quiet: true });
+            toast("Фото модели загружено");
+          })
           .catch(() => toast("Фото модели не загрузилось", true));
       }
       persistCache();
-      renderArchive();
-      renderDatalists();
-      renderTabs();
+      render();
       resetModelForm();
-      toast(id ? "Модель обновлена" : "Модель добавлена в архив");
+      // Сервер уже обновил одноимённые детали — забираем точные значения.
+      refresh({ quiet: true });
+      toast(id || data.updated ? "Модель обновлена вместе с деталями" : "Модель добавлена в архив");
     }
     setSync("ok");
   } catch (error) {
@@ -3003,6 +3035,10 @@ function useModelInAddForm(model) {
   if (els.fWeight) els.fWeight.value = clampWeight(model.weight) > 0 ? String(clampWeight(model.weight)) : "";
   if (els.fPrint) els.fPrint.value = clampPrintMin(model.printMin) > 0 ? String(clampPrintMin(model.printMin)) : "";
   if (els.fOrder) els.fOrder.value = "";
+  // Дальнейший ввод названия снова управляет автозаполнением этих полей.
+  for (const field of [els.fQty, els.fPrice, els.fLink, els.fWeight, els.fPrint]) {
+    if (field) field.dataset.auto = "1";
+  }
   // Фото модели переезжает в карточку новой детали.
   attachModelPhotoToPart(model);
   switchTab("parts");
@@ -3620,7 +3656,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "14";
+const SW_VERSION = "15";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
@@ -3652,6 +3688,7 @@ function bind() {
     if (!els.quickInput.value.trim()) {
       els.fMaterial.dataset.auto = "1";
       els.fColor.dataset.auto = "1";
+      if (els.fLink) els.fLink.dataset.auto = "1";
     }
     syncParsedFields();
   });
@@ -3683,7 +3720,7 @@ function bind() {
     els.detailsToggle.setAttribute("aria-expanded", String(open));
   });
 
-  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fWeight, els.fPrint]) {
+  for (const field of [els.fQty, els.fPrice, els.fMaterial, els.fColor, els.fPriority, els.fLink, els.fWeight, els.fPrint]) {
     if (!field) continue;
     const markDirty = () => { field.dataset.auto = "0"; };
     field.addEventListener("input", markDirty);
