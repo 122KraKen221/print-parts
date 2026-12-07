@@ -798,6 +798,16 @@ function visibleParts() {
     list = list.filter((part) => part.orderId === state.orderFilter);
   }
 
+  // Завершённые заказы живут в архиве внизу. В обычном списке их папок нет;
+  // поиск, фильтр статуса или выбранный заказ возвращают их обратно.
+  if (state.filter === "all" && !query && state.orderFilter === "all") {
+    list = list.filter((part) => {
+      if (!part.orderId) return true;
+      const order = orderById(part.orderId);
+      return !order || order.status !== "done";
+    });
+  }
+
   if (query) {
     list = list.filter((part) =>
       [part.name, part.material, part.color, part.note, part.link, orderTitle(part.orderId)]
@@ -844,8 +854,11 @@ function render() {
   els.progressText.textContent = stat.done + " из " + total;
 
   const list = visibleParts();
-  els.listCount.textContent = state.filter === "all" && !state.search
-    ? total + " " + plural(total, "деталь", "детали", "деталей")
+  const defaultView = state.filter === "all" && !state.search.trim() && state.orderFilter === "all";
+  els.listCount.textContent = defaultView
+    ? list.length === total
+      ? total + " " + plural(total, "деталь", "детали", "деталей")
+      : list.length + " из " + total + " " + plural(total, "детали", "деталей", "деталей")
     : list.length + " из " + total;
 
   const listSum = list.reduce((sum, part) => sum + totalOf(part), 0);
@@ -858,7 +871,7 @@ function render() {
     if (!state.parts.some((part) => part.id === id)) state.selected.delete(id);
   }
 
-  els.parts.innerHTML = partsListHtml(list);
+  els.parts.innerHTML = partsListHtml(list) || emptyHtml({ archivedOnly: defaultView && state.parts.length > 0 });
   bindFolderToggles();
 
   const allChecked = list.length > 0 && list.every((part) => state.selected.has(part.id));
@@ -967,6 +980,14 @@ function orderFolderHtml(order, parts) {
   const open = isFolderOpen(order);
   const due = dueInfo(order);
   const progress = stats.qty ? Math.round((stats.printed / stats.qty) * 100) : 0;
+  const actions = order.status === "active"
+    ? `<span class="folder-actions">
+         <button type="button" class="folder-action" data-folder-edit>Переименовать</button>
+         <button type="button" class="folder-action" data-folder-complete>Завершить</button>
+       </span>`
+    : `<span class="folder-actions">
+         <button type="button" class="folder-action" data-folder-restore>Вернуть в работу</button>
+       </span>`;
   const bits = [
     `<span class="folder-stat">${stats.parts.length} ${plural(stats.parts.length, "деталь", "детали", "деталей")} · ${stats.qty} шт</span>`,
     stats.sum > 0 ? `<span class="folder-stat folder-money">${esc(fmtMoney(stats.sum))}</span>` : "",
@@ -984,6 +1005,7 @@ function orderFolderHtml(order, parts) {
         <span class="folder-main">
           <span class="folder-title">${esc(order.title)}</span>
           <span class="folder-stats">${bits.join("")}</span>
+          ${actions}
         </span>
         <span class="folder-progress" aria-label="Напечатано ${stats.printed} из ${stats.qty}">
           <span class="progress"><span class="progress-bar" style="width:${progress}%"></span></span>
@@ -993,14 +1015,24 @@ function orderFolderHtml(order, parts) {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
         </span>
       </summary>
-      <div class="folder-parts">${parts.map((part) => partRowHtml(part, false)).join("")}</div>
+      <div class="folder-parts">${parts.length
+        ? parts.map((part) => partRowHtml(part, false)).join("")
+        : `<p class="folder-empty">В заказе пока нет деталей — добавьте их кнопкой «В заказ».</p>`}</div>
     </details>`;
 }
 
 function partsListHtml(list) {
-  if (!list.length) return emptyHtml();
   const groups = new Map();
   const loose = [];
+  const defaultView = state.filter === "all" && !state.search.trim() && state.orderFilter === "all";
+
+  // В обычном виде показываем и только что созданные пустые заказы — иначе
+  // новая папка появлялась бы лишь внизу, вне поля зрения.
+  if (defaultView) {
+    for (const order of state.orders) {
+      if (order.status === "active") groups.set(order.id, { order, parts: [] });
+    }
+  }
 
   for (const part of list) {
     const order = part.orderId ? orderById(part.orderId) : null;
@@ -1042,17 +1074,19 @@ function bindFolderToggles() {
   }
 }
 
-function emptyHtml() {
+function emptyHtml({ archivedOnly = false } = {}) {
   const filtered = state.parts.length > 0;
   return `
     <div class="empty">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M9 20h6"/><path d="M12 12v2"/>
       </svg>
-      <h3>${filtered ? "Ничего не найдено" : "Пока пусто"}</h3>
-      <p>${filtered
-        ? "Попробуйте изменить фильтр или поисковый запрос."
-        : "Продиктуйте первую деталь — она появится здесь и сразу станет доступна на всех устройствах."}</p>
+      <h3>${archivedOnly ? "Активных работ нет" : filtered ? "Ничего не найдено" : "Пока пусто"}</h3>
+      <p>${archivedOnly
+        ? "Завершённые заказы находятся в архиве ниже. Их детали можно открыть через фильтр по заказу."
+        : filtered
+          ? "Попробуйте изменить фильтр или поисковый запрос."
+          : "Продиктуйте первую деталь — она появится здесь и сразу станет доступна на всех устройствах."}</p>
     </div>`;
 }
 
@@ -1209,7 +1243,7 @@ function renderOrders() {
 
   els.ordersActive.innerHTML = active.length
     ? active.map((order) => orderCardHtml(order, false)).join("")
-    : `<p class="order-empty">Активных заказов нет. Соберите детали в заказ кнопкой «В заказ» над списком.</p>`;
+    : `<p class="order-empty">Активных заказов нет. Создайте заказ кнопкой «Новый заказ» в списке работ.</p>`;
   els.ordersDone.innerHTML = done.length
     ? done.map((order) => orderCardHtml(order, true)).join("")
     : `<p class="order-empty">В архиве пока пусто.</p>`;
@@ -2546,6 +2580,8 @@ function upsertPlastic(plastic) {
 
 function resetOrderForm() {
   state.editingOrderId = null;
+  if (els.orderCreate) els.orderCreate.open = false;
+  if (els.orderCreateLabel) els.orderCreateLabel.textContent = "Новый заказ";
   if (!els.orderForm) return;
   els.orderForm.reset();
   els.oTitle.value = "";
@@ -2558,6 +2594,11 @@ function startEditOrder(id) {
   const order = orderById(id);
   if (!order) return;
   state.editingOrderId = id;
+  if (els.orderCreate) {
+    els.orderCreate.open = true;
+    if (els.orderCreateLabel) els.orderCreateLabel.textContent = "Изменить заказ";
+    els.orderCreate.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
   els.oTitle.value = order.title;
   if (els.oDue) els.oDue.value = order.dueDate || "";
   els.oCancel.hidden = false;
@@ -2601,6 +2642,12 @@ async function setOrderStatus(id, status) {
   if (!order || order.status === status) return;
   const previous = order.status;
   order.status = status;
+  // Скрытые в архив детали не должны оставаться в массовом выборе.
+  if (status === "done") {
+    for (const part of state.parts) {
+      if (part.orderId === id) state.selected.delete(part.id);
+    }
+  }
   render();
   try {
     const data = await api("/orders/" + encodeURIComponent(id), {
@@ -3573,7 +3620,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "13";
+const SW_VERSION = "14";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
@@ -3665,6 +3712,19 @@ function bind() {
   });
 
   els.parts.addEventListener("click", (event) => {
+    // Действия в шапке папки заказа не должны раскрывать/сворачивать её.
+    const folderAction = event.target.closest("[data-folder-edit], [data-folder-complete], [data-folder-restore]");
+    if (folderAction) {
+      event.preventDefault();
+      event.stopPropagation();
+      const folder = folderAction.closest("[data-order-folder]");
+      if (!folder) return;
+      const id = folder.dataset.orderFolder;
+      if (folderAction.hasAttribute("data-folder-edit")) startEditOrder(id);
+      else if (folderAction.hasAttribute("data-folder-complete")) setOrderStatus(id, "done");
+      else setOrderStatus(id, "active");
+      return;
+    }
     const edit = event.target.closest("[data-edit]");
     if (edit) {
       const row = edit.closest(".part-row");
@@ -4133,6 +4193,8 @@ function init() {
     dWritten: $("#d-written"),
     dictionaryList: $("#dictionary-list"),
     orderForm: $("#order-form"),
+    orderCreate: $("#order-create"),
+    orderCreateLabel: $("#order-create-label"),
     oTitle: $("#o-title"),
     oDue: $("#o-due"),
     oCancel: $("#o-cancel"),

@@ -70,7 +70,7 @@
   </style>
   <!-- Полные стили. Критический минимум выше уже делает страницу читаемой,
        даже если файл не догрузится. -->
-  <link rel="stylesheet" href="styles.css?v=23">
+  <link rel="stylesheet" href="styles.css?v=24">
 </head>
 <body>
   <div class="app">
@@ -113,7 +113,7 @@
         <hr>
         <button type="button" data-menu="change-key">Сменить ключ на этом устройстве</button>
         <button type="button" data-menu="logout">Выйти</button>
-        <p class="menu-hint">Версия 1.13 · автоподстановка пластика, словарь замен</p>
+        <p class="menu-hint">Версия 1.14 · заказы в списке, архив отдельно</p>
       </div>
     </header>
 
@@ -274,6 +274,24 @@
             </div>
           </div>
 
+          <details class="order-create" id="order-create">
+            <summary class="order-create-summary">
+              <span class="order-create-plus" aria-hidden="true">+</span>
+              <span id="order-create-label">Новый заказ</span>
+            </summary>
+            <form id="order-form" class="inline-form order-create-form">
+              <input id="o-title" type="text" maxlength="200" placeholder="Название заказа" required>
+              <label class="due-field">
+                <span>Срок сдачи</span>
+                <input id="o-due" type="date">
+              </label>
+              <div class="inline-form-actions">
+                <button class="ghost" id="o-cancel" type="button" hidden>Отмена</button>
+                <button class="primary" id="o-submit" type="submit">Создать заказ</button>
+              </div>
+            </form>
+          </details>
+
           <div class="parts-head" id="parts-head">
             <input type="checkbox" id="select-all" aria-label="Выбрать все">
             <span></span>
@@ -290,21 +308,10 @@
         <section class="panel-card orders-panel" aria-labelledby="orders-inline-title">
           <div class="panel-head">
             <div>
-              <h2 id="orders-inline-title">Заказы</h2>
-              <span class="hint">Создайте заказ и соберите в него детали из списка выше.</span>
+              <h2 id="orders-inline-title">Все заказы</h2>
+              <span class="hint">Активные и завершённые заказы. Создание — в списке выше.</span>
             </div>
           </div>
-          <form id="order-form" class="inline-form">
-            <input id="o-title" type="text" maxlength="200" placeholder="Название заказа" required>
-            <label class="due-field">
-              <span>Срок сдачи</span>
-              <input id="o-due" type="date">
-            </label>
-            <div class="inline-form-actions">
-              <button class="ghost" id="o-cancel" type="button" hidden>Отмена</button>
-              <button class="primary" id="o-submit" type="submit">Создать заказ</button>
-            </div>
-          </form>
           <div id="orders-active" class="orders-list"></div>
           <details class="orders-archive-details">
             <summary>Архив заказов</summary>
@@ -613,7 +620,7 @@
   </datalist>
   <datalist id="color-options"></datalist>
 
-  <script src="app.js?v=23" defer></script>
+  <script src="app.js?v=24" defer></script>
   <script>
     // Если приложение не запустилось за 8 секунд, показываем подсказку.
     setTimeout(function () {

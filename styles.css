@@ -722,11 +722,35 @@ svg { display: block; }
 .folder-money { color: var(--accent-strong); font-weight: 650; }
 .folder-progress { flex: none; display: flex; align-items: center; gap: 6px; margin-top: 7px; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .folder-progress .progress { width: 46px; flex: none; height: 4px; }
+.folder-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.folder-action {
+  height: 25px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.folder-action:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.folder-action[data-folder-complete]:hover {
+  border-color: #f59e0b;
+  background: #fff7ed;
+  color: #b45309;
+}
 .folder-caret { flex: none; margin-top: 7px; color: var(--muted-2); transition: transform .15s; }
 .folder-caret svg { width: 16px; height: 16px; display: block; }
 .order-folder[open] .folder-caret { transform: rotate(90deg); }
 .folder-parts { border-top: 1px solid var(--line); }
 .folder-parts .part-row { padding-left: 14px; padding-right: 14px; }
+.folder-empty { margin: 0; padding: 12px 16px; font-size: 12px; color: var(--muted); }
 .loose-head {
   display: flex;
   align-items: baseline;
@@ -1457,6 +1481,46 @@ svg { display: block; }
 .panel-head .hint { display: block; margin-top: 2px; }
 
 /* ── Заказы ────────────────────────────────────────────── */
+/* Создание заказа прямо над списком работ. */
+.order-create {
+  margin: 0 14px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.order-create[open] {
+  border-style: solid;
+  border-color: var(--line);
+  background: var(--surface);
+}
+.order-create-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--accent-strong);
+  user-select: none;
+}
+.order-create-summary::-webkit-details-marker { display: none; }
+.order-create-summary:hover { background: var(--accent-soft); }
+.order-create-plus {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+}
+.order-create-form { padding: 0 12px 12px; }
 .inline-form { display: flex; flex-wrap: wrap; gap: 8px; }
 .inline-form input {
   flex: 1 1 190px;
