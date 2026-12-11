@@ -1263,8 +1263,9 @@ function renderOrders() {
 
 /* ── Общий список к печати ──────────────────────────────── */
 
-// Одна модель = одна строка, даже если она встречается в нескольких заказах.
-// Завершённые заказы в список не попадают: это архив.
+// Одна модель в одном материале и цвете = одна строка, даже если она
+// встречается в нескольких заказах. Цвет важен для печати, поэтому
+// «белый» и «золотой» Дед Мороз считаются отдельно.
 function printGroups() {
   const groups = new Map();
   for (const part of state.parts) {
@@ -1272,8 +1273,9 @@ function printGroups() {
       const order = orderById(part.orderId);
       if (!order || order.status !== "active") continue;
     }
-    const key = normalizeKey(part.name) || String(part.name || "").trim().toLowerCase();
-    if (!key) continue;
+    const nameKey = normalizeKey(part.name) || String(part.name || "").trim().toLowerCase();
+    if (!nameKey) continue;
+    const key = nameKey + "|" + normalizeKey(part.material) + "|" + normalizeKey(part.color);
 
     let group = groups.get(key);
     if (!group) {
@@ -1282,8 +1284,8 @@ function printGroups() {
         name: part.name,
         parts: [],
         orders: new Set(),
-        material: "",
-        color: "",
+        material: part.material || "",
+        color: part.color || "",
         photo: "",
         hasPhoto: false,
         photoId: "",
@@ -1295,8 +1297,6 @@ function printGroups() {
       const order = orderById(part.orderId);
       if (order) group.orders.add(order.title);
     }
-    if (!group.material && part.material) group.material = part.material;
-    if (!group.color && part.color) group.color = part.color;
     if (!group.photo && part.photo) group.photo = part.photo;
     if (!group.photoId && (part.photo || part.hasPhoto)) {
       group.photoId = part.id;
@@ -1376,7 +1376,7 @@ function renderPrintList() {
         <h3>${groups.length ? "Всё напечатано" : "Пока нечего печатать"}</h3>
         <p>${groups.length
           ? "Готовые работы убраны из общего списка. Включите «Показывать напечатанные», чтобы они остались на виду."
-          : "Добавьте детали в работу или в активный заказ — они появятся здесь одной строкой на модель."}</p>
+          : "Добавьте детали в работу или в активный заказ — они появятся здесь одной строкой на модель и цвет."}</p>
       </div>`;
 }
 
@@ -3800,7 +3800,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "17";
+const SW_VERSION = "18";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
