@@ -1310,10 +1310,71 @@ function printGroups() {
     group.qty = group.parts.reduce((sum, part) => sum + clampQty(part.qty), 0);
     group.printed = group.parts.reduce((sum, part) => sum + clampPrinted(part.printedQty, part.qty), 0);
     group.remaining = Math.max(0, group.qty - group.printed);
+    // Сколько ещё предстоит напечатать в граммах и минутах — по этой строке
+    // видно, сколько времени займёт партия одного цвета.
+    group.weightLeft = group.parts.reduce((sum, part) => {
+      const left = Math.max(0, clampQty(part.qty) - clampPrinted(part.printedQty, part.qty));
+      return sum + clampWeight(part.weight) * left;
+    }, 0);
+    group.minLeft = group.parts.reduce((sum, part) => {
+      const left = Math.max(0, clampQty(part.qty) - clampPrinted(part.printedQty, part.qty));
+      return sum + clampPrintMin(part.printMin) * left;
+    }, 0);
   }
   return list.sort((a, b) => {
     if ((a.remaining > 0) !== (b.remaining > 0)) return a.remaining > 0 ? -1 : 1;
     return String(a.name).localeCompare(String(b.name), "ru");
+  });
+}
+
+// Цвет для заголовка пластика: сначала ищем свой пластик, потом словарь
+// цветов, а если ничего не нашли — нейтральный серый.
+function printPlasticHex(material, color) {
+  const plastic = findPlastic(material, color) || plasticCandidates(material, color)[0];
+  const plasticHex = plastic && /^#[0-9a-f]{6}$/i.test(plastic.hex || "") ? plastic.hex : "";
+  if (plasticHex) return plasticHex;
+  const colorKey = normalizeKey(color);
+  const palette = state.colors.find((item) => normalizeKey(item.name) === colorKey);
+  return palette && /^#[0-9a-f]{6}$/i.test(palette.hex || "") ? palette.hex : "#cbd5e1";
+}
+
+// Второй уровень группировки: одинаковый пластик (материал + цвет) — одна
+// секция, чтобы белые детали из разных заказов печатались одной партией.
+function printSections() {
+  const sections = new Map();
+  for (const group of printGroups()) {
+    const key = normalizeKey(group.material) + "|" + normalizeKey(group.color);
+    let section = sections.get(key);
+    if (!section) {
+      section = {
+        key,
+        material: group.material || "",
+        color: group.color || "",
+        hex: printPlasticHex(group.material, group.color),
+        groups: [],
+      };
+      sections.set(key, section);
+    }
+    section.groups.push(group);
+  }
+
+  const list = [...sections.values()];
+  for (const section of list) {
+    section.groups.sort((a, b) => {
+      if ((a.remaining > 0) !== (b.remaining > 0)) return a.remaining > 0 ? -1 : 1;
+      return String(a.name).localeCompare(String(b.name), "ru");
+    });
+    section.models = section.groups.length;
+    section.qty = section.groups.reduce((sum, group) => sum + group.qty, 0);
+    section.printed = section.groups.reduce((sum, group) => sum + group.printed, 0);
+    section.remaining = Math.max(0, section.qty - section.printed);
+    section.weightLeft = section.groups.reduce((sum, group) => sum + group.weightLeft, 0);
+    section.minLeft = section.groups.reduce((sum, group) => sum + group.minLeft, 0);
+  }
+  return list.sort((a, b) => {
+    if ((a.remaining > 0) !== (b.remaining > 0)) return a.remaining > 0 ? -1 : 1;
+    return String(a.material).localeCompare(String(b.material), "ru") ||
+      String(a.color).localeCompare(String(b.color), "ru");
   });
 }
 
@@ -1323,7 +1384,6 @@ function printRowHtml(group) {
     : group.hasPhoto
       ? `<button type="button" class="photo-load" data-print-photo="${esc(group.photoId)}" title="Показать фото" aria-label="Показать фото"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg></button>`
       : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M12 12v2"/></svg>`;
-  const specs = [group.material, group.color].filter(Boolean).join(" · ");
   const orders = [...group.orders];
 
   return `
@@ -1335,7 +1395,6 @@ function printRowHtml(group) {
           <span class="print-left${group.remaining > 0 ? "" : " done"}">${group.remaining > 0 ? group.remaining + " осталось" : "готово"}</span>
         </div>
         <div class="p-meta">
-          ${specs ? `<span class="badge mat">${esc(specs)}</span>` : ""}
           ${orders.map((title) => `<span class="badge order">${esc(title)}</span>`).join("")}
           <span class="print-counts">${group.qty} шт · ${group.printed} напечатано</span>
         </div>
@@ -1348,19 +1407,61 @@ function printRowHtml(group) {
     </div>`;
 }
 
+// Секция одного пластика: заголовок с цветным образцом, прогрессом и
+// общим весом/временем оставшихся деталей, ниже — модели этого цвета.
+function printSectionHtml(section, visibleGroups) {
+  const title = [section.material, section.color].filter(Boolean);
+  const titleHtml = title.length
+    ? title.map((part, index) => `${index ? '<span class="print-group-sep">·</span>' : ""}<span>${esc(part)}</span>`).join("")
+    : `<span>Без пластика</span>`;
+  const meta = [
+    `${section.models} ${plural(section.models, "модель", "модели", "моделей")}`,
+    `${section.qty} ${plural(section.qty, "деталь", "детали", "деталей")}`,
+    section.remaining > 0 ? `${section.remaining} осталось` : "готово",
+    section.weightLeft > 0 ? "≈ " + fmtWeight(section.weightLeft) : "",
+    section.minLeft > 0 ? "≈ " + fmtPrintMin(section.minLeft) : "",
+  ].filter(Boolean).join(" · ");
+  const pct = section.qty ? Math.round((section.printed / section.qty) * 100) : 0;
+
+  return `
+    <section class="print-group${section.remaining > 0 ? "" : " is-done"}" data-print-group="${esc(section.key)}" style="--print-swatch:${esc(section.hex)}">
+      <div class="print-group-head">
+        <span class="print-group-swatch" aria-hidden="true"></span>
+        <span class="print-group-main">
+          <span class="print-group-title">${titleHtml}</span>
+          <span class="print-group-meta">${esc(meta)}</span>
+        </span>
+        <span class="print-group-progress" aria-label="Напечатано ${section.printed} из ${section.qty}">
+          <span class="print-group-count"><b>${section.printed}</b> из ${section.qty}</span>
+          <span class="progress"><span class="progress-bar" style="width:${pct}%"></span></span>
+        </span>
+      </div>
+      <div class="print-group-rows">${visibleGroups.map(printRowHtml).join("")}</div>
+    </section>`;
+}
+
 function renderPrintList() {
   if (!els.printList) return;
-  const groups = printGroups();
-  const visible = state.printShowDone ? groups : groups.filter((group) => group.remaining > 0);
+  const sections = printSections();
+  const groups = sections.reduce((list, section) => list.concat(section.groups), []);
+  const visible = sections
+    .map((section) => ({
+      section,
+      groups: state.printShowDone ? section.groups : section.groups.filter((group) => group.remaining > 0),
+    }))
+    .filter((entry) => entry.groups.length);
   const totalQty = groups.reduce((sum, group) => sum + group.qty, 0);
   const printed = groups.reduce((sum, group) => sum + group.printed, 0);
   const remaining = Math.max(0, totalQty - printed);
   const pending = groups.filter((group) => group.remaining > 0).length;
+  const pendingSections = sections.filter((section) => section.remaining > 0).length;
 
   if (els.printCount) {
     els.printCount.textContent = pending
-      ? pending + " " + plural(pending, "модель", "модели", "моделей") + " · " + remaining + " " + plural(remaining, "деталь", "детали", "деталей") + " осталось"
-      : groups.length ? "Всё напечатано" : "Список пуст";
+      ? pendingSections + " " + plural(pendingSections, "пластик", "пластика", "пластиков") + " · " +
+        pending + " " + plural(pending, "модель", "модели", "моделей") + " · " +
+        remaining + " " + plural(remaining, "деталь", "детали", "деталей") + " осталось"
+      : sections.length ? "Всё напечатано" : "Список пуст";
   }
   if (els.printProgress) {
     els.printProgress.textContent = groups.length ? "Напечатано " + printed + " из " + totalQty : "";
@@ -1368,15 +1469,15 @@ function renderPrintList() {
   if (els.printShowDone) els.printShowDone.checked = state.printShowDone;
 
   els.printList.innerHTML = visible.length
-    ? visible.map(printRowHtml).join("")
+    ? `<div class="print-groups">${visible.map((entry) => printSectionHtml(entry.section, entry.groups)).join("")}</div>`
     : `<div class="empty print-empty">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M9 20h6"/><path d="M12 12v2"/>
         </svg>
-        <h3>${groups.length ? "Всё напечатано" : "Пока нечего печатать"}</h3>
-        <p>${groups.length
+        <h3>${sections.length ? "Всё напечатано" : "Пока нечего печатать"}</h3>
+        <p>${sections.length
           ? "Готовые работы убраны из общего списка. Включите «Показывать напечатанные», чтобы они остались на виду."
-          : "Добавьте детали в работу или в активный заказ — они появятся здесь одной строкой на модель и цвет."}</p>
+          : "Добавьте детали в работу или в активный заказ — они появятся здесь, сгруппированные по пластику и цвету."}</p>
       </div>`;
 }
 
@@ -3800,7 +3901,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "18";
+const SW_VERSION = "19";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
