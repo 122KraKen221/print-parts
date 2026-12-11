@@ -46,6 +46,7 @@ const state = {
   modelsSearch: "",
   modelsPage: 1,
   sort: "priority",
+  printShowDone: false,
   selected: new Set(),
   folderOpen: {},
   editingId: null,
@@ -883,6 +884,7 @@ function render() {
   updateBulkBar();
   renderTabs();
   renderOrders();
+  renderPrintList();
   renderOrderOptions();
   renderPlastics();
   renderDictionary();
@@ -1095,7 +1097,7 @@ function emptyHtml({ archivedOnly = false } = {}) {
 /* ── Вкладки, заказы и пластики ─────────────────────────── */
 
 function switchTab(tab) {
-  const valid = ["parts", "models", "plastics", "dictionary"];
+  const valid = ["parts", "print", "models", "plastics", "dictionary"];
   const next = valid.includes(tab) ? tab : "parts";
   state.tab = next;
   // Смена вкладки глушит активную диктовку: микрофон один на всё приложение.
@@ -1123,9 +1125,11 @@ function renderTabs() {
   setBadge(els.tabBadgeModels, state.models.length);
   setBadge(els.tabBadgePlastics, state.plastics.length);
   setBadge(els.tabBadgeDictionary, state.dictionary.length);
+  const pending = printGroups().filter((group) => group.remaining > 0).length;
+  setBadge(els.tabBadgePrint, pending);
 }
 
-function orderOptionsHtml({ includeDone = false, selected = "", noneLabel = "Без заказа" } = {}) {
+function orderOptionsHtml({ includeDone = false, selected = "", keepOrderId = "", noneLabel = "Без заказа" } = {}) {
   const options = [];
   if (noneLabel !== null) options.push(`<option value="">${esc(noneLabel)}</option>`);
   const sorted = [...state.orders].sort((a, b) => {
@@ -1133,7 +1137,9 @@ function orderOptionsHtml({ includeDone = false, selected = "", noneLabel = "Б�
     return new Date(b.createdAt) - new Date(a.createdAt);
   });
   for (const order of sorted) {
-    if (!includeDone && order.status !== "active") continue;
+    // Завершённый заказ показываем только у детали, которая уже в нём лежит:
+    // перенести работу в архив или добавить туда новую нельзя.
+    if (!includeDone && order.status !== "active" && order.id !== keepOrderId) continue;
     const suffix = order.status === "done" ? " (архив)" : "";
     options.push(
       `<option value="${esc(order.id)}"${order.id === selected ? " selected" : ""}>${esc(order.title + suffix)}</option>`
@@ -1150,7 +1156,9 @@ function renderOrderOptions() {
   }
   if (els.eOrder) {
     const current = els.eOrder.value;
-    els.eOrder.innerHTML = orderOptionsHtml({ includeDone: true });
+    const editing = state.editingId ? state.parts.find((part) => part.id === state.editingId) : null;
+    const keepOrderId = editing ? editing.orderId || "" : "";
+    els.eOrder.innerHTML = orderOptionsHtml({ selected: current, keepOrderId });
     if ([...els.eOrder.options].some((option) => option.value === current)) els.eOrder.value = current;
   }
   if (els.orderFilter) {
@@ -1179,6 +1187,8 @@ function orderStats(orderId) {
 }
 
 function dueInfo(order) {
+  // Завершённый заказ лежит в архиве: срок больше не актуален и не может быть просрочен.
+  if (!order || order.status !== "active") return null;
   if (!order.dueDate) return null;
   const due = new Date(order.dueDate + "T00:00:00");
   if (Number.isNaN(due.getTime())) return null;
@@ -1249,6 +1259,137 @@ function renderOrders() {
   els.ordersDone.innerHTML = done.length
     ? done.map((order) => orderCardHtml(order, true)).join("")
     : `<p class="order-empty">В архиве пока пусто.</p>`;
+}
+
+/* ── Общий список к печати ──────────────────────────────── */
+
+// Одна модель = одна строка, даже если она встречается в нескольких заказах.
+// Завершённые заказы в список не попадают: это архив.
+function printGroups() {
+  const groups = new Map();
+  for (const part of state.parts) {
+    if (part.orderId) {
+      const order = orderById(part.orderId);
+      if (!order || order.status !== "active") continue;
+    }
+    const key = normalizeKey(part.name) || String(part.name || "").trim().toLowerCase();
+    if (!key) continue;
+
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key,
+        name: part.name,
+        parts: [],
+        orders: new Set(),
+        material: "",
+        color: "",
+        photo: "",
+        hasPhoto: false,
+        photoId: "",
+      };
+      groups.set(key, group);
+    }
+    group.parts.push(part);
+    if (part.orderId) {
+      const order = orderById(part.orderId);
+      if (order) group.orders.add(order.title);
+    }
+    if (!group.material && part.material) group.material = part.material;
+    if (!group.color && part.color) group.color = part.color;
+    if (!group.photo && part.photo) group.photo = part.photo;
+    if (!group.photoId && (part.photo || part.hasPhoto)) {
+      group.photoId = part.id;
+      group.hasPhoto = true;
+    }
+  }
+
+  const list = [...groups.values()];
+  for (const group of list) {
+    group.parts.sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+    group.qty = group.parts.reduce((sum, part) => sum + clampQty(part.qty), 0);
+    group.printed = group.parts.reduce((sum, part) => sum + clampPrinted(part.printedQty, part.qty), 0);
+    group.remaining = Math.max(0, group.qty - group.printed);
+  }
+  return list.sort((a, b) => {
+    if ((a.remaining > 0) !== (b.remaining > 0)) return a.remaining > 0 ? -1 : 1;
+    return String(a.name).localeCompare(String(b.name), "ru");
+  });
+}
+
+function printRowHtml(group) {
+  const thumb = group.photo
+    ? `<img src="${esc(group.photo)}" alt="" loading="lazy" data-photo>`
+    : group.hasPhoto
+      ? `<button type="button" class="photo-load" data-print-photo="${esc(group.photoId)}" title="Показать фото" aria-label="Показать фото"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg></button>`
+      : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M12 12v2"/></svg>`;
+  const specs = [group.material, group.color].filter(Boolean).join(" · ");
+  const orders = [...group.orders];
+
+  return `
+    <div class="print-row${group.remaining > 0 ? "" : " is-done"}" data-print-key="${esc(group.key)}">
+      <div class="p-thumb${group.photo || group.hasPhoto ? " has" : ""}">${thumb}</div>
+      <div class="print-main">
+        <div class="print-title">
+          <b>${esc(group.name)}</b>
+          <span class="print-left${group.remaining > 0 ? "" : " done"}">${group.remaining > 0 ? group.remaining + " осталось" : "готово"}</span>
+        </div>
+        <div class="p-meta">
+          ${specs ? `<span class="badge mat">${esc(specs)}</span>` : ""}
+          ${orders.map((title) => `<span class="badge order">${esc(title)}</span>`).join("")}
+          <span class="print-counts">${group.qty} шт · ${group.printed} напечатано</span>
+        </div>
+      </div>
+      <div class="p-qty print-qty" aria-label="Напечатано ${group.printed} из ${group.qty}">
+        <button type="button" class="step-btn" data-print-step="-1"${group.printed <= 0 ? " disabled" : ""} aria-label="Уменьшить напечатанное">−</button>
+        <span class="printed-count"><b>${group.printed}</b> из ${group.qty}</span>
+        <button type="button" class="step-btn" data-print-step="1"${group.printed >= group.qty ? " disabled" : ""} aria-label="Увеличить напечатанное">+</button>
+      </div>
+    </div>`;
+}
+
+function renderPrintList() {
+  if (!els.printList) return;
+  const groups = printGroups();
+  const visible = state.printShowDone ? groups : groups.filter((group) => group.remaining > 0);
+  const totalQty = groups.reduce((sum, group) => sum + group.qty, 0);
+  const printed = groups.reduce((sum, group) => sum + group.printed, 0);
+  const remaining = Math.max(0, totalQty - printed);
+  const pending = groups.filter((group) => group.remaining > 0).length;
+
+  if (els.printCount) {
+    els.printCount.textContent = pending
+      ? pending + " " + plural(pending, "модель", "модели", "моделей") + " · " + remaining + " " + plural(remaining, "деталь", "детали", "деталей") + " осталось"
+      : groups.length ? "Всё напечатано" : "Список пуст";
+  }
+  if (els.printProgress) {
+    els.printProgress.textContent = groups.length ? "Напечатано " + printed + " из " + totalQty : "";
+  }
+  if (els.printShowDone) els.printShowDone.checked = state.printShowDone;
+
+  els.printList.innerHTML = visible.length
+    ? visible.map(printRowHtml).join("")
+    : `<div class="empty print-empty">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 17v3h10v-3"/><path d="M9 20h6"/><path d="M12 12v2"/>
+        </svg>
+        <h3>${groups.length ? "Всё напечатано" : "Пока нечего печатать"}</h3>
+        <p>${groups.length
+          ? "Готовые работы убраны из общего списка. Включите «Показывать напечатанные», чтобы они остались на виду."
+          : "Добавьте детали в работу или в активный заказ — они появятся здесь одной строкой на модель."}</p>
+      </div>`;
+}
+
+function changeGroupPrinted(key, delta) {
+  const group = printGroups().find((item) => item.key === key);
+  if (!group) return;
+  if (delta > 0) {
+    const target = group.parts.find((part) => clampPrinted(part.printedQty, part.qty) < clampQty(part.qty));
+    if (target) changePrinted(target.id, 1);
+  } else if (delta < 0) {
+    const target = [...group.parts].reverse().find((part) => clampPrinted(part.printedQty, part.qty) > 0);
+    if (target) changePrinted(target.id, -1);
+  }
 }
 
 function renderPlastics() {
@@ -1873,7 +2014,10 @@ async function openEdit(id) {
     els.ePrinted.max = String(clampQty(part.qty));
     els.ePrinted.value = clampPrinted(part.printedQty, part.qty);
   }
-  if (els.eOrder) els.eOrder.value = part.orderId || "";
+  if (els.eOrder) {
+    els.eOrder.innerHTML = orderOptionsHtml({ selected: part.orderId || "", keepOrderId: part.orderId || "" });
+    els.eOrder.value = part.orderId || "";
+  }
   if (els.ePrice) els.ePrice.value = clampPrice(part.price) > 0 ? String(clampPrice(part.price)) : "";
   if (els.eWeight) els.eWeight.value = clampWeight(part.weight) > 0 ? String(clampWeight(part.weight)) : "";
   if (els.ePrint) els.ePrint.value = clampPrintMin(part.printMin) > 0 ? String(clampPrintMin(part.printMin)) : "";
@@ -3656,7 +3800,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "16";
+const SW_VERSION = "17";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
@@ -3795,6 +3939,24 @@ function bind() {
       changeStatus(row.dataset.id, event.target.value);
     }
   });
+
+  els.printList.addEventListener("click", (event) => {
+    const step = event.target.closest("[data-print-step]");
+    if (step) {
+      const row = step.closest("[data-print-key]");
+      if (row) changeGroupPrinted(row.dataset.printKey, Number(step.dataset.printStep) || 0);
+      return;
+    }
+    const photo = event.target.closest("[data-print-photo]");
+    if (photo) loadPartPhoto(photo.dataset.printPhoto);
+  });
+
+  if (els.printShowDone) {
+    els.printShowDone.addEventListener("change", () => {
+      state.printShowDone = els.printShowDone.checked;
+      renderPrintList();
+    });
+  }
 
   els.selectAll.addEventListener("change", () => {
     const list = visibleParts();
@@ -4197,6 +4359,10 @@ function init() {
     orderFilter: $("#order-filter"),
     selectAll: $("#select-all"),
     parts: $("#parts"),
+    printList: $("#print-list"),
+    printCount: $("#print-count"),
+    printProgress: $("#print-progress"),
+    printShowDone: $("#print-show-done"),
     bulkbar: $("#bulkbar"),
     bulkCount: $("#bulk-count"),
     toast: $("#toast"),
@@ -4223,6 +4389,7 @@ function init() {
     cancelBtn: $("#cancel-btn"),
     deleteBtn: $("#delete-btn"),
     tabBadgeModels: $("#tab-badge-models"),
+    tabBadgePrint: $("#tab-badge-print"),
     tabBadgePlastics: $("#tab-badge-plastics"),
     tabBadgeDictionary: $("#tab-badge-dictionary"),
     dictionaryForm: $("#dictionary-form"),

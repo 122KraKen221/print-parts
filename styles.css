@@ -1875,6 +1875,68 @@ svg { display: block; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.error { background: #b91c1c; }
 
+/* ── Общий список к печати ─────────────────────────────── */
+.print-head { flex-wrap: wrap; }
+.print-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.print-summary #print-count { font-weight: 650; color: var(--text); }
+.print-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+.print-toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.print-list { border-top: 1px solid var(--line); }
+.print-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 12px 2px;
+  border-bottom: 1px solid var(--line);
+}
+.print-row:last-child { border-bottom: 0; }
+.print-row.is-done { opacity: .62; }
+.print-row .p-thumb { grid-area: auto; }
+.print-main { min-width: 0; }
+.print-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 9px;
+}
+.print-title b { font-size: 14.5px; font-weight: 650; letter-spacing: -.01em; }
+.print-left {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.print-left.done { background: var(--surface-2); color: var(--muted); }
+.print-counts { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.print-row .p-meta { margin-top: 4px; }
+.print-row .print-qty { grid-area: auto; justify-self: end; }
+.print-empty { border-top: 0; }
+
+@media (max-width: 560px) {
+  .print-row { grid-template-columns: 40px minmax(0, 1fr); }
+  .print-row .print-qty { grid-column: 1 / -1; justify-self: start; padding-left: 52px; }
+}
+
 @media (max-width: 620px) {
   .inline-form-actions { width: 100%; justify-content: flex-end; }
   .plastic-form { grid-template-columns: minmax(0, 1fr); }
