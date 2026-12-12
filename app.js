@@ -77,7 +77,10 @@ let recordCancelled = false;
 let micBusy = false;
 let installPrompt = null;
 let restoreInput = null;
-let lastAutoRefresh = 0;
+let lastRefreshAttempt = 0;
+let refreshPromise = null;
+let syncRetryTimer = null;
+let syncRetryCount = 0;
 let themeMedia = null;
 const printedTimers = new Map();
 // Куда попадает диктовка: "part" | "model" | "plastic".
@@ -296,27 +299,37 @@ function wsAvailable() {
   return typeof WebSocket !== "undefined";
 }
 
-function wsRequestOnce(path, method, body, key, timeout) {
-  return new Promise((resolve, reject) => {
-    let socket;
+// Если WebSocket для фото не поднялся, не тратим время на него для каждого
+// следующего 12-КБ фрагмента: пару минут идём обычным HTTP.
+let wsSkipUntil = 0;
+
+function wsRequest(path, method, body, key, timeout) {
+  let socket;
+  let settled = false;
+  let timer = null;
+  let rejectPromise = null;
+  let chunks = "";
+
+  const promise = new Promise((resolve, reject) => {
+    rejectPromise = reject;
     try {
       const target = new URL("/ws", API_ORIGIN || location.origin);
       target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
       socket = new WebSocket(target.href);
     } catch (error) {
+      settled = true;
       reject(error);
       return;
     }
 
-    let settled = false;
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       try { socket.close(); } catch {}
       fn(value);
     };
-    const timer = setTimeout(
+    timer = setTimeout(
       () => finish(reject, new Error("WebSocket: таймаут запроса")),
       timeout
     );
@@ -333,78 +346,181 @@ function wsRequestOnce(path, method, body, key, timeout) {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
       if (!message || message.id !== 1) return;
+      // Большой ответ сервер отдаёт несколькими сообщениями.
+      if (typeof message.chunk === "string" && message.body === undefined) {
+        chunks += message.chunk;
+        if (message.done) {
+          finish(resolve, { id: 1, status: message.status, body: chunks });
+        }
+        return;
+      }
       finish(resolve, message);
     });
 
     socket.addEventListener("error", () => finish(reject, new Error("WebSocket: ошибка соединения")));
     socket.addEventListener("close", () => finish(reject, new Error("WebSocket закрыт")));
   });
+
+  return {
+    promise,
+    abort() {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { socket?.close(); } catch {}
+      if (rejectPromise) rejectPromise(new Error("WebSocket: запрос отменён"));
+    },
+  };
 }
 
 function parseJson(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-async function api(path, options = {}) {
-  const { timeout = 20000, retries = 0, key = state.key, ...rest } = options;
-  const method = String(rest.method || "GET").toUpperCase();
-  const body = typeof rest.body === "string"
-    ? rest.body
-    : (rest.body === undefined || rest.body === null ? undefined : JSON.stringify(rest.body));
-
-  // 1) Свой WebSocket на каждый запрос — соединение не успевает накопить
-  //    больше ~24 КБ, после чего эта сеть его обрывает.
-  if (wsAvailable()) {
-    try {
-      const message = await wsRequestOnce(path, method, body, key, timeout);
-      const data = typeof message.body === "string" ? parseJson(message.body) : null;
-      if (message.status >= 200 && message.status < 300) return data;
-      const error = new Error((data && data.error) || ("Ошибка " + message.status));
-      error.status = message.status;
-      throw error;
-    } catch (error) {
-      // Ответ сервера (например, 401) — это не сбой транспорта.
-      if (error && error.status) throw error;
-    }
+function parseWsResponse(message) {
+  const raw = typeof message.body === "string" ? message.body : "";
+  const data = parseJson(raw);
+  if (message.status >= 200 && message.status < 300) {
+    // Обрезанный ответ (бывает на мобильных прокси) нельзя принимать за
+    // пустой список — иначе приложение молча останется со старыми данными.
+    if (raw.trim() && data === null) throw new Error("Некорректный ответ сервера");
+    return data;
   }
+  const error = new Error((data && data.error) || ("Ошибка " + message.status));
+  error.status = message.status;
+  throw error;
+}
 
-  // 2) Обычный HTTP — запасной путь.
+function httpRequestOnce(path, { method, body, key, timeout, headers }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
-  let response;
-  try {
-    response = await fetch(API_ORIGIN + "/api" + path, {
-      ...rest,
+  const promise = (async () => {
+    const response = await fetch(API_ORIGIN + "/api" + path, {
+      method,
+      body,
+      cache: "no-store",
       signal: controller.signal,
       headers: {
         "content-type": "application/json",
         "x-key": key,
-        ...(options.headers || {}),
+        ...headers,
       },
     });
-  } catch (error) {
-    clearTimeout(timer);
-    const recoverable = error.name === "AbortError" || error instanceof TypeError;
-    if (recoverable && retries > 0) {
-      await sleep(500);
-      return api(path, { ...options, timeout, retries: retries - 1 });
+    if (!response.ok) {
+      let message = "Ошибка " + response.status;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch {}
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
     }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-  if (!response.ok) {
-    let message = "Ошибка " + response.status;
+    if (response.status === 204) return null;
+    const raw = await response.text();
+    const data = parseJson(raw);
+    if (raw.trim() && data === null) throw new Error("Некорректный ответ сервера");
+    return data;
+  })().finally(() => clearTimeout(timer));
+
+  return {
+    promise,
+    abort() {
+      clearTimeout(timer);
+      controller.abort();
+    },
+  };
+}
+
+async function httpApi(path, options) {
+  const retries = Number(options.retries) || 0;
+  let attempt = 0;
+  while (true) {
+    const request = httpRequestOnce(path, options);
     try {
-      const data = await response.json();
-      if (data && data.error) message = data.error;
-    } catch {}
-    const error = new Error(message);
-    error.status = response.status;
-    throw error;
+      return await request.promise;
+    } catch (error) {
+      const recoverable = error.name === "AbortError" || error instanceof TypeError;
+      if (recoverable && attempt < retries) {
+        attempt += 1;
+        await sleep(500);
+        continue;
+      }
+      throw error;
+    }
   }
-  if (response.status === 204) return null;
-  return response.json();
+}
+
+// Гонка двух каналов: кто ответит первым — тот и выиграл. Для GET это
+// безопасно (запрос только читает), а второй канал сразу закрываем.
+function firstSuccess(requests) {
+  return new Promise((resolve, reject) => {
+    let left = requests.length;
+    if (!left) {
+      reject(new Error("Нет доступных способов связи"));
+      return;
+    }
+    const failures = [];
+    for (const request of requests) {
+      request.promise.then(
+        (value) => {
+          for (const other of requests) {
+            if (other !== request) {
+              try { other.abort?.(); } catch {}
+            }
+          }
+          resolve(value);
+        },
+        (error) => {
+          failures.push(error);
+          left -= 1;
+          if (left === 0) {
+            // 401/403 от сервера важнее сетевой ошибки: покажем экран входа.
+            const serverError = failures.find((failure) => failure && failure.status);
+            reject(serverError || failures[0] || new Error("Нет связи с сервером"));
+          }
+        }
+      );
+    }
+  });
+}
+
+async function api(path, options = {}) {
+  const { timeout = 20000, retries = 0, key = state.key, headers, ...rest } = options;
+  const method = String(rest.method || "GET").toUpperCase();
+  const body = typeof rest.body === "string"
+    ? rest.body
+    : (rest.body === undefined || rest.body === null ? undefined : JSON.stringify(rest.body));
+  const request = { method, body, key, timeout, headers, retries };
+
+  // 1) Чтение — сразу и WebSocket, и HTTP. Раньше мобильный WebSocket мог
+  //    висеть до 20 секунд, и обновление происходило только после таймаута.
+  //    Фото идут фрагментами по 12 КБ — их не дублируем, чтобы не жечь
+  //    мобильный трафик.
+  const photoChunk = /\/photo(?:\?|$)/.test(path);
+  if (!photoChunk && wsAvailable() && (method === "GET" || method === "HEAD")) {
+    const ws = wsRequest(path, method, body, key, timeout);
+    const http = httpRequestOnce(path, request);
+    return firstSuccess([
+      { promise: ws.promise.then(parseWsResponse), abort: ws.abort },
+      { promise: http.promise, abort: http.abort },
+    ]);
+  }
+
+  // 2) Запись и фрагменты фото — сначала WebSocket, затем обычный HTTP.
+  //    Повторять запись параллельно нельзя: можно создать деталь дважды.
+  if (wsAvailable() && !(photoChunk && Date.now() < wsSkipUntil)) {
+    try {
+      const wsTimeout = photoChunk ? Math.min(timeout, 10000) : timeout;
+      const message = await wsRequest(path, method, body, key, wsTimeout).promise;
+      return parseWsResponse(message);
+    } catch (error) {
+      if (photoChunk && !(error && error.status)) wsSkipUntil = Date.now() + 120000;
+      if (error && error.status) throw error;
+    }
+  }
+
+  return httpApi(path, request);
 }
 
 const PHOTO_CHUNK = 12000;
@@ -581,37 +697,93 @@ function restoreCache() {
   } catch {}
 }
 
-async function refresh({ quiet = false } = {}) {
+function scheduleSyncRetry() {
+  if (syncRetryTimer || !state.key) return;
+  // Мобильная сеть часто «просыпается» с задержкой после блокировки экрана:
+  // один неудачный запрос не должен оставлять приложение со старыми данными
+  // до следующего открытия вкладки.
+  const delay = Math.min(30_000, 1500 * Math.pow(2, syncRetryCount));
+  syncRetryCount = Math.min(syncRetryCount + 1, 5);
+  syncRetryTimer = setTimeout(() => {
+    syncRetryTimer = null;
+    if (state.key && document.visibilityState === "visible") refresh({ quiet: true });
+  }, delay);
+}
+
+function autoRefresh() {
+  if (!state.key || !els.login.hidden) return;
+  // Не дёргаем сеть повторно, если попытка была мгновение назад:
+  // focus и visibilitychange приходят почти одновременно.
+  if (Date.now() - lastRefreshAttempt < 3000) return;
+  refresh({ quiet: true });
+}
+
+function refresh({ quiet = false } = {}) {
   if (!state.key) return;
+  // Параллельные вызовы (фокус, visibilitychange, online, интервал) не
+  // должны дублировать загрузку — иначе ответы приходят вразнобой и
+  // перетирают более свежие данные.
+  if (refreshPromise) return refreshPromise;
+  lastRefreshAttempt = Date.now();
   if (!quiet) setSync("loading");
-  try {
-    const data = await api("/parts");
-    const incoming = Array.isArray(data.parts) ? data.parts : [];
-    const previous = new Map(state.parts.map((part) => [part.id, part]));
-    for (const part of incoming) {
-      const old = previous.get(part.id);
-      if (old && old.photo && part.hasPhoto) part.photo = old.photo;
+
+  refreshPromise = (async () => {
+    let failures = 0;
+    let staleRechecks = 0;
+    for (;;) {
+      const baseline = state.lastSync ? state.lastSync.getTime() : 0;
+      try {
+        const data = await api("/parts", { timeout: 15000 });
+        // Пока шёл запрос, пользователь мог сохранить деталь: ответ мог быть
+        // снят до этой записи. Не затираем свежие локальные данные старым
+        // ответом, а перечитываем ещё раз.
+        const current = state.lastSync ? state.lastSync.getTime() : 0;
+        if (current !== baseline && staleRechecks < 2) {
+          staleRechecks += 1;
+          await sleep(150);
+          continue;
+        }
+        const incoming = Array.isArray(data.parts) ? data.parts : [];
+        const previous = new Map(state.parts.map((part) => [part.id, part]));
+        for (const part of incoming) {
+          const old = previous.get(part.id);
+          if (old && old.photo && part.hasPhoto) part.photo = old.photo;
+        }
+        state.parts = incoming;
+        if (Array.isArray(data.models)) state.models = data.models;
+        if (Array.isArray(data.colors)) state.colors = data.colors;
+        if (Array.isArray(data.orders)) state.orders = data.orders;
+        if (Array.isArray(data.plastics)) state.plastics = data.plastics;
+        if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
+        applyModelsToParts();
+        state.lastSync = new Date();
+        syncRetryCount = 0;
+        if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
+        persistCache();
+        render();
+        renderArchive();
+        renderDatalists();
+        setSync("ok");
+        loadPhotos();
+        return;
+      } catch (error) {
+        if (error.status === 401) { setSync("offline"); showLogin(); return; }
+        // До трёх быстрых повторов: на телефоне первый запрос после
+        // разблокировки часто обрывается, а следующий проходит.
+        if (failures < 3) {
+          failures += 1;
+          await sleep(700 * failures);
+          continue;
+        }
+        setSync("offline");
+        scheduleSyncRetry();
+        if (!quiet) toast("Не удалось обновить: " + error.message, true);
+        return;
+      }
     }
-    state.parts = incoming;
-    if (Array.isArray(data.models)) state.models = data.models;
-    if (Array.isArray(data.colors)) state.colors = data.colors;
-    if (Array.isArray(data.orders)) state.orders = data.orders;
-    if (Array.isArray(data.plastics)) state.plastics = data.plastics;
-    if (Array.isArray(data.dictionary)) state.dictionary = data.dictionary.map(normalizeDictionaryItem);
-    applyModelsToParts();
-    state.lastSync = new Date();
-    lastAutoRefresh = Date.now();
-    persistCache();
-    render();
-    renderArchive();
-    renderDatalists();
-    setSync("ok");
-    loadPhotos();
-  } catch (error) {
-    if (error.status === 401) { setSync("offline"); showLogin(); return; }
-    setSync("offline");
-    if (!quiet) toast("Не удалось обновить: " + error.message, true);
-  }
+  })().finally(() => { refreshPromise = null; });
+
+  return refreshPromise;
 }
 
 /* ── Разбор продиктованной фразы ─────────────────────────── */
@@ -3901,7 +4073,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "19";
+const SW_VERSION = "20";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
@@ -4397,21 +4569,30 @@ function bind() {
     }
   });
 
-  window.addEventListener("online", () => { setSync("ok"); refresh({ quiet: true }); });
+  window.addEventListener("online", () => {
+    syncRetryCount = 0;
+    if (!state.key || !els.login.hidden) return;
+    setSync("loading");
+    refresh({ quiet: true });
+  });
   window.addEventListener("offline", () => setSync("offline"));
 
-  window.addEventListener("focus", () => {
-    if (Date.now() - lastAutoRefresh > 30_000 && els.login.hidden && state.key) refresh({ quiet: true });
+  window.addEventListener("focus", autoRefresh);
+
+  // На телефоне это главный сигнал «приложение снова на экране»: после
+  // блокировки экрана focus может не приходить, а visibilitychange — да.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") autoRefresh();
   });
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && Date.now() - lastAutoRefresh > 30_000) {
-      refresh({ quiet: true });
-    }
+  // Возврат из кэша истории (кнопка «назад» на телефоне): таймеры и данные
+  // могли устареть, пока страница была заморожена.
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) autoRefresh();
   });
 
   setInterval(() => {
-    if (document.visibilityState === "visible" && state.key) refresh({ quiet: true });
+    if (document.visibilityState === "visible") autoRefresh();
   }, 60_000);
 }
 
