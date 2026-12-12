@@ -645,9 +645,16 @@
 
   <script src="app.js?v=32" defer></script>
   <script>
-    // Если приложение не запустилось за 8 секунд, показываем подсказку.
+    // Если приложение не запустилось за 8 секунд, значит большой файл
+    // (app.js) не дошёл: на собственном домене автоматически открываем
+    // приложение с GitHub Pages, иначе показываем подсказку.
     setTimeout(function () {
       if (!window.__ppReady) {
+        var host = location.hostname;
+        if (host === "xn--h1aalz.xn--p1ai" || host === "www.xn--h1aalz.xn--p1ai") {
+          location.replace("https://122kraken221.github.io/print-parts/");
+          return;
+        }
         var el = document.getElementById("boot-error");
         if (el) el.hidden = false;
       }
