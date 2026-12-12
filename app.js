@@ -336,7 +336,8 @@ function wsRequest(path, method, body, key, timeout) {
 
     socket.addEventListener("open", () => {
       try {
-        socket.send(JSON.stringify({ id: 1, path, method, body, key }));
+        // v: 2 — клиент понимает ответы, разбитые на фрагменты.
+        socket.send(JSON.stringify({ id: 1, v: 2, path, method, body, key }));
       } catch (error) {
         finish(reject, error);
       }
@@ -4073,7 +4074,7 @@ function setupInstall() {
   });
 }
 
-const SW_VERSION = "20";
+const SW_VERSION = "21";
 
 async function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
